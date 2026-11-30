@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HPC 值班模擬器 — H200 GPU 叢集 On-Call</title>
+<meta name="description" content="瀏覽器上玩的 HPC 資料中心值班模擬遊戲：處理 GPU XID、Slurm、Ceph、CDU 液冷、InfiniBand 事件，學習真實排障指令。">
+<link rel="stylesheet" href="css/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🖥️</text></svg>">
+</head>
+<body>
+<header class="top">
+  <h1>🖥️ HPC 值班模擬器 <small>H200 Cluster On-Call</small></h1>
+  <div class="stats">
+    <div><label>時間</label><b id="clock">22:00</b><small id="elapsed">0h00m</small></div>
+    <div><label>難度</label><b>Lv.<span id="level">1</span></b></div>
+    <div><label>分數</label><b id="score">0</b></div>
+    <div><label>SLA</label><b id="sla">100.00%</b></div>
+    <div><label>最高分</label><b id="best">—</b></div>
+    <div><label>備品</label><b id="spares" class="sm">—</b></div>
+  </div>
+</header>
+
+<main class="grid">
+  <section class="col dash">
+    <div class="panel"><h2>節點 <small>12 × HGX H200（8 GPU）</small></h2><div id="nodes" class="nodes"></div></div>
+    <div class="panel"><h2>Slurm</h2><div id="slurm"></div></div>
+    <div class="row2">
+      <div class="panel"><h2>電力</h2><div id="power"></div></div>
+      <div class="panel"><h2>液冷 CDU-1</h2><div id="cooling"></div></div>
+    </div>
+    <div class="panel"><h2>儲存 / 網路</h2><div id="storage"></div></div>
+  </section>
+
+  <section class="col ops">
+    <div class="panel"><h2>🚨 事件</h2><div id="incidents" class="incidents"></div></div>
+    <div class="panel"><h2 id="act-title">可執行的指令</h2><div id="actions" class="actions"></div>
+      <div class="timebar"><button id="btn-wait" class="ghost">⏭ 等待 5 分鐘</button><button id="btn-wait6" class="ghost">⏩ 等待 30 分鐘</button><span class="muted">每執行一個指令也會經過 5 分鐘</span></div>
+    </div>
+    <div id="feedback" class="panel" hidden></div>
+    <div class="panel term-wrap"><h2>終端機 <small>root@mgmt01</small></h2><pre id="terminal" class="terminal"></pre></div>
+    <div class="panel"><h2>值班日誌</h2><ul id="log" class="log"></ul></div>
+  </section>
+</main>
+
+<footer>非官方教學遊戲。指令與輸出格式參考 NVIDIA、SchedMD Slurm、Ceph、ipmitool、smartmontools、InfiniBand diags 的公開文件，數值皆為模擬。<a href="https://docs.nvidia.com/deploy/xid-errors/" target="_blank" rel="noopener">NVIDIA XID 文件</a></footer>
+
+<div id="start-overlay" class="overlay">
+  <div class="dialog">
+    <h2>🌙 今晚你值班</h2>
+    <p>你是 GPU 叢集的值班工程師：12 台 HGX H200（共 96 張 GPU）、Slurm 排程、Ceph 儲存、CDU 液冷、InfiniBand 網路。</p>
+    <ul>
+      <li>事件會隨機發生：GPU XID、節點失聯、CDU 泵浦故障、Ceph OSD down、job 卡死、IB 抖動、電力超限。</li>
+      <li>點選事件 → 選擇要執行的<strong>真實指令</strong>。先診斷、再處理、最後驗證。</li>
+      <li>每個指令經過 5 分鐘。事件沒解決就持續扣 SLA；錯誤或破壞性操作會扣分、甚至讓事情更糟。</li>
+      <li>節點跑 job 會產生分數。時間越久難度越高；撐到 08:00 交班有額外獎勵，之後是無盡模式。</li>
+      <li><b>Game Over</b>：SLA &lt; 90%、冷卻液 ≥ 45°C 熱關機、或同時 ≥ 6 台節點失效。</li>
+    </ul>
+    <p class="muted" id="start-best"></p>
+    <button id="btn-start" class="primary">開始值班</button>
+  </div>
+</div>
+
+<div id="gameover" class="overlay" hidden>
+  <div class="dialog">
+    <h2>💥 值班結束</h2>
+    <p id="go-reason"></p>
+    <p id="go-stats"></p>
+    <p class="muted" id="go-best"></p>
+    <button id="btn-restart" class="primary">再值一次班</button>
+  </div>
+</div>
+
+<script src="js/incidents.js"></script>
+<script src="js/game.js"></script>
+</body>
+</html>

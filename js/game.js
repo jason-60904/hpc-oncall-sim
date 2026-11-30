@@ -1,0 +1,417 @@
+/* HPC On-Call Sim — 遊戲引擎與介面（純 vanilla JS，無外部相依） */
+(function () {
+  'use strict';
+  const DEFS = window.HPC_INCIDENTS;
+  const NODE_COUNT = 12, TICK_MIN = 5, LEVEL_TICKS = 24;
+  const SHIFT_TICKS = 120; // 22:00 → 08:00
+  const SLA_MIN = 90, THERMAL_MAX = 45, FAIL_NODES_MAX = 6, BASE_CAP = 130;
+  const BEST_KEY = 'hpc-oncall-sim:best';
+  const T0 = Date.UTC(2026, 10, 30, 22, 0, 0); // 值班開始 22:00（台北時間）
+  const DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const USERS = ['alice', 'bob', 'chen', 'dai', 'eve', 'frank'];
+  const JOBNAMES = ['llama-ft', 'sd-train', 'md-sim', 'wrf-ens', 'bert-pt', 'vasp-relax', 'moe-pt', 'cfd-les'];
+  const $ = s => document.querySelector(s);
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const p2 = n => String(n).padStart(2, '0');
+
+  // ---------- 可重現亂數 ----------
+  function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  const params = new URLSearchParams(location.search);
+  let rand = mulberry32(Number(params.get('seed')) || (Date.now() & 0xffffffff));
+
+  let S = null, autoSpawn = true, selected = null, timers = [];
+
+  // ---------- 遊戲 API（事件定義透過 G 操作狀態） ----------
+  const G = {
+    get S() { return S; },
+    rand: () => rand(),
+    int: (a, b) => a + Math.floor(rand() * (b - a + 1)),
+    pick: arr => arr[Math.floor(rand() * arr.length)],
+    date: t => new Date(T0 + (t === undefined ? S.tick : t) * TICK_MIN * 60000 + ((t === undefined ? S.tick : t) * 7919 % 60) * 1000),
+    now() { return G.date(); },
+    fmtCtime(d) { if (typeof d === 'number') d = G.date(d); return `${DOW[d.getUTCDay()]} ${MON[d.getUTCMonth()]} ${p2(d.getUTCDate())} ${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}:${p2(d.getUTCSeconds())} ${d.getUTCFullYear()}`; },
+    fmtDmesg: t => G.fmtCtime(G.date(t)),
+    fmtIso(t) { const d = G.date(t); return `${d.getUTCFullYear()}-${p2(d.getUTCMonth() + 1)}-${p2(d.getUTCDate())}T${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}:${p2(d.getUTCSeconds())}`; },
+    fmtSys(t) { const d = G.date(t); return `${DOW[d.getUTCDay()]} ${G.fmtIso(t).replace('T', ' ')} CST`; },
+    fmtJournal(t) { const d = G.date(t); return `${MON[d.getUTCMonth()]} ${p2(d.getUTCDate())} ${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}:${p2(d.getUTCSeconds())}`; },
+    hms(sec) { const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60; return `${h}:${p2(m)}:${p2(s)}`; },
+    node: name => S.nodes.find(n => n.name === name),
+    nodelist(names) {
+      const nums = names.map(n => parseInt(n.slice(3))).sort((a, b) => a - b);
+      if (nums.length === 1) return 'gpu' + p2(nums[0]);
+      const parts = []; let st = nums[0], pv = nums[0];
+      for (let i = 1; i <= nums.length; i++) { if (nums[i] === pv + 1) { pv = nums[i]; continue; } parts.push(st === pv ? p2(st) : `${p2(st)}-${p2(pv)}`); st = pv = nums[i]; }
+      return `gpu[${parts.join(',')}]`;
+    },
+    slurmState(nd) {
+      if (S.tick < nd.rebootUntil) return 'REBOOT';
+      if (nd.down) return 'DOWN';
+      if (nd.drain) return nd.jobId ? 'DRNG' : 'DRAIN';
+      return nd.jobId ? 'ALLOC' : 'IDLE';
+    },
+    nodeDraw(nd) {
+      if (S.tick < nd.rebootUntil) return 1.5;
+      const j = nd.jobId && S.jobs.running.find(x => x.id === nd.jobId);
+      if (j && !j.hung) return 2.2 + 8 * S.power.pl / 700;
+      if (j && j.hung) return 3.4;
+      return nd.down ? 1.2 : 2.2;
+    },
+    totalDraw: () => S.nodes.reduce((a, n) => a + G.nodeDraw(n), 0),
+    later(ticks, fn) { timers.push({ at: S.tick + ticks, fn }); },
+    log(msg, cls) { S.log.unshift({ t: S.tick, msg, cls: cls || '' }); if (S.log.length > 60) S.log.pop(); },
+    penalize(p) {
+      if (!p) return;
+      S.sla = Math.max(0, S.sla - (p.sla || 0)); S.score -= (p.score || 0); S.penalties++;
+      if (p.msg) G.log(`扣分：${p.msg}`, 'bad');
+    },
+    // --- 節點操作 ---
+    faultNode(name, inc, kind) { const nd = G.node(name); nd.fault = inc.id; nd.faultKind = kind; G.failJobsOn(name, kind === 'ib' ? 'NCCL error (IB link down)' : 'GPU XID error'); },
+    drainNode(name, reason) { const nd = G.node(name); nd.drain = true; nd.reason = reason; },
+    resumeNode(name, keepFault) { const nd = G.node(name); nd.drain = false; nd.down = false; nd.reason = ''; if (!keepFault) { nd.fault = null; nd.faultKind = null; nd.blackhole = 0; } },
+    rebootNode(name, ticks, resumeAfter) {
+      const nd = G.node(name); G.failJobsOn(name, 'node rebooted');
+      nd.rebootUntil = S.tick + ticks;
+      if (resumeAfter) G.later(ticks, () => { if (!nd.rma) { nd.drain = false; nd.reason = ''; } G.log(`${name} 重開機完成${resumeAfter ? '，已自動 RESUME' : ''}`); });
+    },
+    rmaNode(name) {
+      const nd = G.node(name); nd.drain = true; nd.rma = true; nd.reason = 'RMA';
+      const back = () => { nd.rma = false; nd.drain = false; nd.reason = ''; nd.fault = null; nd.faultKind = null; };
+      if (S.spares.gpu > 0) { S.spares.gpu--; nd.rebootUntil = S.tick + 3; G.later(3, () => { back(); G.log(`${name} 換卡完成：nvidia-smi 8 張 H200 正常，已 RESUME`, 'good'); }); }
+      else { G.later(24, () => { back(); S.spares.gpu++; G.log(`原廠 RMA 回件：${name} 換卡完成並 RESUME，另補 1 張備品`, 'good'); }); }
+    },
+    otherReasons(except) { return S.nodes.filter(n => n.name !== except && (n.drain || n.down) && n.reason).map(n => `\n${(n.reason + ' '.repeat(21)).slice(0, 21)}root      ${G.fmtIso(S.tick)} ${n.name}`).join(''); },
+    plOut(w) { const from = S.power.pl; return S.nodes.slice(0, 2).map(n => [0, 1].map(i => `${n.name}: Power limit for GPU 00000000:${['18', '2A'][i]}:00.0 was set to ${w}.00 W from ${from}.00 W.`).join('\n')).join('\n') + `\n… (${S.nodes.length} nodes × 8 GPUs)\n${S.nodes[0].name}: All done.`; },
+    osdTree(downId) {
+      let s = 'ID  CLASS  WEIGHT    TYPE NAME            STATUS  REWEIGHT  PRI-AFF\n-1         83.83416  root default\n';
+      for (let h = 0; h < 3; h++) {
+        s += `-${3 + h * 2}         27.94472      host ceph-node${h + 1}\n`;
+        for (let k = 0; k < 8; k++) { const id = h * 8 + k; const dn = id === downId && S.ceph.down; s += `${String(id).padStart(2)}    ssd   3.49309          osd.${id}${' '.repeat(id < 10 ? 13 : 12)}${dn ? 'down' : '  up'}   1.00000  1.00000\n`; }
+      }
+      return s.trimEnd();
+    },
+    // --- Job 操作 ---
+    releaseJob(j) { j.nodes.forEach(nm => { const nd = G.node(nm); if (nd.jobId === j.id) nd.jobId = null; }); S.jobs.running = S.jobs.running.filter(x => x !== j); },
+    failJobsOn(name, why, quiet) {
+      const nd = G.node(name); if (!nd || !nd.jobId) return;
+      const j = S.jobs.running.find(x => x.id === nd.jobId); if (!j) { nd.jobId = null; return; }
+      G.releaseJob(j); S.jobs.failed++; S.score -= j.n * 25;
+      if (!quiet) G.log(`Job ${j.id}（${j.user}/${j.name}，${j.n} 節點）失敗：${why}`, 'bad');
+      j.hung = false; j.elapsed = 0; j.nodes = []; S.jobs.pending.push(j); // 使用者重送
+      const hi = S.incidents.find(i => i.type === 'HUNG' && i.jobRef === j); if (hi) G.resolve(hi, 'auto');
+    },
+    failAllRunning(why) { S.jobs.running.slice().forEach(j => G.failJobsOn(j.nodes[0], why)); },
+    pickHealthyJob() { const c = S.jobs.running.filter(j => !j.hung && j.n >= 2); return c.length ? G.pick(c) : null; },
+    requeueJob(j) { G.releaseJob(j); j.hung = false; j.nodes = []; S.jobs.pending.unshift(j); G.log(`Job ${j.id} 已 requeue，將從 checkpoint 繼續`, 'good'); },
+    cancelJob(j) { G.releaseJob(j); S.jobs.cancelled++; G.log(`Job ${j.id} 已取消`); },
+    cancelUserJobs(user) { S.jobs.running.filter(x => x.user === user).forEach(x => G.cancelJob(x)); S.jobs.pending = S.jobs.pending.filter(x => x.user !== user); },
+    resolve(inc, how) { resolveIncident(inc, how); },
+  };
+
+  // ---------- 初始化 ----------
+  function newState() {
+    timers = []; selected = null;
+    S = {
+      tick: 0, level: 1, score: 0, sla: 100, over: false, reason: '', started: true,
+      nodes: Array.from({ length: NODE_COUNT }, (_, i) => ({ name: 'gpu' + p2(i + 1), drain: false, down: false, rebootUntil: 0, fault: null, faultKind: null, jobId: null, reason: '', rma: false })),
+      jobs: { running: [], pending: [], nextId: 48201, done: 0, failed: 0, cancelled: 0 },
+      power: { cap: BASE_CAP, pl: 700, capUntil: 0 },
+      cool: { supply: 32.4, flow: 120, dp: 1.1, pumpFail: false },
+      ceph: { down: 0, total: 24, err: false },
+      spares: { gpu: 1, disk: 1 },
+      incidents: [], nextInc: 1, resolved: 0, penalties: 0, log: [], term: [], feedback: null,
+    };
+    for (let i = 0; i < 9; i++) newJob();
+    schedule(true);
+    S.jobs.running.forEach(j => { j.elapsed = G.int(0, Math.floor(j.dur / 2)); });
+    for (let i = 0; i < 3; i++) newJob();
+    G.log('接班：12 台 HGX H200（96 GPU）、Slurm 23.11、Ceph 24 OSD、CDU-1 液冷。祝你今晚平安。', 'good');
+  }
+  function newJob() {
+    const r = rand(), n = r < 0.4 ? 1 : r < 0.72 ? 2 : r < 0.93 ? 3 : 4;
+    S.jobs.pending.push({ id: S.jobs.nextId++, user: G.pick(USERS), name: G.pick(JOBNAMES), n, dur: G.int(10, 40), elapsed: 0, nodes: [], hung: false });
+  }
+  function schedulable(nd) { return !nd.drain && !nd.down && S.tick >= nd.rebootUntil && !nd.jobId && !nd.failedNow; }
+  function schedule(initial) {
+    let guard = 0;
+    while (S.jobs.pending.length && guard++ < 30) {
+      const free = S.nodes.filter(schedulable);
+      const idx = S.jobs.pending.findIndex(j => j.n <= free.length); // 簡化的 backfill
+      if (idx < 0) break;
+      const j = S.jobs.pending.splice(idx, 1)[0];
+      const picked = free.slice(0, j.n);
+      j.nodes = picked.map(n => n.name); j.hung = false;
+      picked.forEach(n => n.jobId = j.id);
+      S.jobs.running.push(j);
+      const bad = picked.find(n => n.fault && (n.faultKind === 'gpu' || n.faultKind === 'ib'));
+      if (bad && !initial) {
+        picked.forEach(n => n.failedNow = true);
+        bad.blackhole = (bad.blackhole || 0) + 1;
+        const first = bad.blackhole === 1 || bad.blackhole % 6 === 0;
+        G.failJobsOn(bad.name, '', true);
+        if (first) G.log(`⚠ ${bad.name} 變成「黑洞節點」：Slurm 一直把 job 派上去又立刻失敗（已累計 ${bad.blackhole} 個）。快 DRAIN！`, 'bad');
+        S.sla = Math.max(0, S.sla - 0.1);
+      }
+    }
+  }
+
+  // ---------- 時間推進 ----------
+  function advance(ticks) {
+    for (let k = 0; k < ticks && !S.over; k++) step();
+    render();
+  }
+  function step() {
+    S.tick++;
+    const lv = 1 + Math.floor(S.tick / LEVEL_TICKS);
+    if (lv > S.level) { S.level = lv; G.log(`⚠ 難度提升到 Lv.${lv}：事件會更頻繁、可能同時發生多起`, 'warn'); }
+    S.nodes.forEach(n => n.failedNow = false);
+    // 定時器
+    const due = timers.filter(t => t.at <= S.tick); timers = timers.filter(t => t.at > S.tick); due.forEach(t => t.fn());
+    // 電力上限事件結束
+    if (S.power.capUntil && S.tick >= S.power.capUntil) {
+      S.power.capUntil = 0; S.power.cap = BASE_CAP; G.log('設施通知：UPS 維護完成，電力上限恢復 130 kW', 'good');
+      if (S.power.pl !== 700 && !S.cool.pumpFail && !S.incidents.some(i => i.type === 'CDU')) { S.power.pl = 700; G.log('已執行 pdsh -w gpu[01-12] nvidia-smi -pl 700（功耗上限恢復）'); }
+    }
+    // Job 進度與產出
+    const plf = S.power.pl >= 700 ? 1 : 0.86;
+    S.jobs.running.slice().forEach(j => {
+      if (j.hung) return;
+      j.elapsed++; S.score += Math.round(j.n * 8 * plf);
+      if (j.elapsed >= j.dur) { G.releaseJob(j); S.jobs.done++; S.score += j.n * 20; }
+    });
+    if (S.jobs.pending.length < 7 && rand() < 0.55) newJob();
+    if (S.jobs.pending.length < 3) newJob();
+    schedule();
+    // 環境：電力
+    const draw = G.totalDraw();
+    if (S.power.capUntil && draw > S.power.cap && rand() < 0.25) {
+      const victims = S.nodes.filter(n => n.jobId && S.tick >= n.rebootUntil).slice(0, 3);
+      victims.forEach(n => G.rebootNode(n.name, 6, false));
+      S.sla = Math.max(0, S.sla - 2.5);
+      G.log(`💥 斷路器跳脫！${victims.map(v => v.name).join(', ') || '(無)'} 斷電，SLA -2.5%`, 'bad');
+    }
+    // 環境：冷卻
+    const c = S.cool;
+    if (c.pumpFail) { c.flow = 55; c.dp = 0.6; c.supply += Math.max(0.15, (draw - 85) / 20); }
+    else { c.flow = 118 + G.int(0, 4); c.dp = 1.1; const target = 32 + Math.max(0, draw - 60) / 60; c.supply += (target - c.supply) * 0.35; }
+    // 事件持續造成 SLA 損失
+    const mult = 1 + 0.1 * (S.level - 1);
+    S.incidents.forEach(i => { S.sla = Math.max(0, S.sla - i.impact * mult); });
+    if (!S.incidents.length) S.sla = Math.min(100, S.sla + 0.1); // 滾動 SLA：平安時慢慢回升
+    if (S.tick === SHIFT_TICKS) { S.score += 2000; S.shiftDone = true; G.log('🌅 08:00 交班時間到！平安撐過夜班 +2000 分。接下來是無盡模式，看你能撐多久。', 'good'); }
+    // 隨機事件
+    if (autoSpawn) {
+      const maxC = Math.min(4, S.level + 1);
+      const p = Math.min(0.35, 0.05 + 0.025 * (S.level - 1));
+      if (S.tick === 3 && !S.incidents.length) spawnRandom();
+      else if (S.incidents.length < maxC && rand() < p) spawnRandom();
+    }
+    checkOver();
+  }
+  function unavailableNodes() { return S.nodes.filter(n => n.down || n.rma || (n.fault && !n.drain)).length; }
+  function checkOver() {
+    if (S.over) return;
+    let r = '';
+    if (S.cool.supply >= THERMAL_MAX) r = `冷卻液供水溫度 ${S.cool.supply.toFixed(1)}°C 超過 ${THERMAL_MAX}°C，GPU 觸發熱保護，整個機房緊急關機。`;
+    else if (S.sla < SLA_MIN) r = `SLA 跌破 ${SLA_MIN}%（${S.sla.toFixed(2)}%），客戶升級投訴，你被叫進主管辦公室。`;
+    else if (unavailableNodes() >= FAIL_NODES_MAX) r = `同時有 ${unavailableNodes()} 台節點故障／離線（≥ ${FAIL_NODES_MAX}），叢集失去服務能力。`;
+    if (r) gameOver(r);
+  }
+  function gameOver(reason) {
+    S.over = true; S.reason = reason;
+    const best = loadBest();
+    S.newBest = !best || S.score > best.score;
+    if (S.newBest) localStorage.setItem(BEST_KEY, JSON.stringify({ score: S.score, ticks: S.tick, level: S.level, resolved: S.resolved }));
+  }
+  function loadBest() { try { return JSON.parse(localStorage.getItem(BEST_KEY)); } catch (e) { return null; } }
+
+  // ---------- 事件 ----------
+  function eligibleTypes() {
+    return Object.keys(DEFS).filter(t => {
+      const d = DEFS[t];
+      if (d.unique === true && S.incidents.some(i => i.type === t)) return false;
+      if (d.unique === 'ceph' && (S.incidents.some(i => DEFS[i.type].unique === 'ceph') || S.ceph.total < 24)) return false;
+      if (t === 'CDU' && S.cool.pumpFail) return false;
+      if (t === 'POWER' && (S.power.capUntil || S.power.pl < 700)) return false;
+      if (d.needsJob && !G.pickHealthyJob()) return false;
+      if (d.needsNode && !candidateNodes().length) return false;
+      return true;
+    });
+  }
+  function candidateNodes() { return S.nodes.filter(n => !n.fault && !n.down && !n.rma && !n.drain && S.tick >= n.rebootUntil); }
+  function spawnRandom() {
+    const types = eligibleTypes(); if (!types.length) return null;
+    const tot = types.reduce((a, t) => a + DEFS[t].weight, 0); let r = rand() * tot;
+    for (const t of types) { r -= DEFS[t].weight; if (r <= 0) return spawn(t); }
+    return spawn(types[types.length - 1]);
+  }
+  function spawn(type, nodeName) {
+    const d = DEFS[type]; if (!d) throw new Error('unknown incident ' + type);
+    const inc = { id: S.nextInc++, type, at: S.tick, flags: {}, done: new Set(), tried: new Set(), impact: d.impact, sev: d.sev };
+    if (d.needsNode) {
+      const c = candidateNodes(); if (!c.length) return null;
+      const busy = c.filter(n => n.jobId);
+      inc.node = nodeName || (busy.length ? G.pick(busy) : G.pick(c)).name;
+    }
+    if (d.needsJob && !G.pickHealthyJob()) return null;
+    d.onset(G, inc);
+    inc.title = d.title(inc.node, inc);
+    inc.actions = shuffle(d.menu(G, inc));
+    S.incidents.push(inc);
+    if (!selected || !S.incidents.includes(selected)) selected = inc;
+    G.log(`🚨 新事件 #${inc.id}：${inc.title}`, 'warn');
+    return inc;
+  }
+  function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+  const GENERIC_EARLY = { sla: 0.4, score: 80, msg: '還沒確認狀況就動手：這一步的前置條件（診斷／前一個處理步驟）還沒完成。先查清楚根因再處理。' };
+
+  function runAction(inc, a) {
+    if (S.over || !S.incidents.includes(inc)) return;
+    const d = DEFS[inc.type];
+    const needsMet = (a.needs || []).every(id => inc.done.has(id));
+    const inSol = d.solution.includes(a.id);
+    let out = '', note = null, cls = '';
+    const sla0 = S.sla, score0 = S.score;
+    switch (a.kind) {
+      case 'diag': out = a.out(); if (inSol) inc.done.add(a.id); break;
+      case 'info': out = a.out(); if (a.onDo) a.onDo(); break;
+      case 'verify':
+        if (needsMet) { out = a.out(); inc.done.add(a.id); } else { out = a.outBad(); note = { kind: 'hint', msg: '狀態還沒恢復——前面的處理步驟還沒做完。' }; }
+        break;
+      case 'act':
+        out = a.out();
+        if (needsMet) { a.onDo && a.onDo(); inc.done.add(a.id); }
+        else { const e = a.early || GENERIC_EARLY; G.penalize(e); e.effect && e.effect(); note = { kind: 'bad', msg: e.msg }; cls = 'bad'; }
+        break;
+      case 'bad':
+        out = a.out(); G.penalize(a.penalty); a.penalty.effect && a.penalty.effect(); note = { kind: 'bad', msg: a.penalty.msg }; cls = 'bad';
+        break;
+      case 'alt':
+        out = a.out();
+        if (needsMet) { a.onDo && a.onDo(); G.penalize(a.penalty); note = { kind: 'warn', msg: a.penalty.msg }; inc.altResolved = true; }
+        else { G.penalize(GENERIC_EARLY); note = { kind: 'bad', msg: GENERIC_EARLY.msg }; cls = 'bad'; }
+        break;
+    }
+    inc.tried.add(a.id);
+    if (cls === 'bad') inc.mistakes = (inc.mistakes || 0) + 1;
+    pushTerm(a.cmd, out, note);
+    if (note) S.feedback = { kind: note.kind, title: note.kind === 'bad' ? '❌ 錯誤操作' : note.kind === 'warn' ? '⚠ 可以更好' : '💡 提示', msg: note.msg, delta: { sla: S.sla - sla0, score: S.score - score0 } };
+    if (S.incidents.includes(inc) && (inc.altResolved || d.solution.every(id => inc.done.has(id)))) resolveIncident(inc, inc.altResolved ? 'alt' : 'ok');
+    advance(a.cost || 1);
+  }
+  function resolveIncident(inc, how) {
+    const d = DEFS[inc.type];
+    S.incidents = S.incidents.filter(i => i !== inc);
+    if (inc.node) { const nd = G.node(inc.node); if (nd && nd.fault === inc.id) { nd.fault = null; nd.faultKind = null; nd.blackhole = 0; if (nd.down && inc.type === 'SLURMD') { nd.down = false; nd.reason = ''; } } }
+    d.onResolve && d.onResolve(G, inc);
+    if (selected === inc) selected = S.incidents[0] || null;
+    if (how === 'auto') { G.log(`事件 #${inc.id} 隨 job 結束而消失（未計分）`); return; }
+    const el = S.tick - inc.at;
+    const speed = Math.max(0.5, 1.5 - 0.05 * el);
+    let bonus = Math.round((150 + 60 * S.level) * speed * (how === 'alt' ? 0.3 : 1));
+    S.score += bonus; S.resolved++;
+    const sol = d.solution.map(id => inc.actions.find(a => a.id === id).cmd);
+    S.feedback = { kind: 'good', title: `✅ 已解決：${inc.title}`, msg: d.explain, sol, delta: { score: bonus }, how };
+    G.log(`✅ 事件 #${inc.id} 解決（+${bonus} 分，用時 ${el * TICK_MIN} 分鐘）`, 'good');
+  }
+
+  // ---------- 終端機 ----------
+  function pushTerm(cmd, out, note) {
+    S.term.push({ cmd, out, note, t: S.tick });
+    if (S.term.length > 30) S.term.shift();
+  }
+
+  // ---------- 畫面 ----------
+  function render() {
+    if (!S) return;
+    const t = G.date(S.tick);
+    $('#clock').textContent = `${p2(t.getUTCHours())}:${p2(t.getUTCMinutes())}`;
+    $('#elapsed').textContent = `${Math.floor(S.tick * TICK_MIN / 60)}h${p2(S.tick * TICK_MIN % 60)}m`;
+    $('#level').textContent = S.level;
+    $('#score').textContent = S.score;
+    const slaEl = $('#sla'); slaEl.textContent = S.sla.toFixed(2) + '%'; slaEl.className = S.sla < 93 ? 'bad' : S.sla < 97 ? 'warn' : 'good';
+    const best = loadBest(); $('#best').textContent = best ? best.score : '—';
+    $('#spares').textContent = `GPU ×${S.spares.gpu}　NVMe ×${S.spares.disk}`;
+    // 節點
+    $('#nodes').innerHTML = S.nodes.map(n => {
+      const st = G.slurmState(n); const j = n.jobId && S.jobs.running.find(x => x.id === n.jobId);
+      const util = j ? (j.hung ? 0 : 88 + (j.id * 7 + S.tick * 3 + parseInt(n.name.slice(3))) % 12) : 0;
+      const flag = n.fault ? (n.faultKind === 'ib' ? '🔌' : n.faultKind === 'slurmd' ? '💀' : '⚠') : n.rma ? '📦' : '';
+      return `<div class="node st-${st.toLowerCase()}${n.fault ? ' fault' : ''}" data-node="${n.name}" title="${esc(n.reason || '')}"><div class="nn">${n.name} <span class="flag">${flag}</span></div><div class="ns">${st}${j ? ' · ' + j.id : ''}</div><div class="bar"><i style="width:${util}%"></i></div><div class="nu">GPU ${util}%</div></div>`;
+    }).join('');
+    // Slurm
+    const run = S.jobs.running, pend = S.jobs.pending;
+    const gpusBusy = run.reduce((a, j) => a + j.n * 8, 0);
+    $('#slurm').innerHTML = `<div class="kv"><b>${run.length}</b> running · <b>${pend.length}</b> pending · GPU 使用 <b>${gpusBusy}</b>/96 · 完成 ${S.jobs.done} · 失敗 ${S.jobs.failed}</div>` +
+      `<table class="jobs"><tr><th>JOBID</th><th>USER</th><th>NAME</th><th>ST</th><th>NODES</th></tr>` +
+      run.slice(0, 6).map(j => `<tr class="${j.hung ? 'hung' : ''}"><td>${j.id}</td><td>${j.user}</td><td>${j.name}</td><td>R</td><td>${G.nodelist(j.nodes)}</td></tr>`).join('') +
+      pend.slice(0, 3).map(j => `<tr class="pd"><td>${j.id}</td><td>${j.user}</td><td>${j.name}</td><td>PD</td><td>(${j.n} nodes)</td></tr>`).join('') + `</table>`;
+    // 電力
+    const draw = G.totalDraw(), pct = Math.min(100, draw / S.power.cap * 100);
+    $('#power').innerHTML = gauge(`${draw.toFixed(1)} / ${S.power.cap} kW`, pct, draw > S.power.cap ? 'bad' : pct > 85 ? 'warn' : 'good') + `<div class="kv">GPU power limit：<b>${S.power.pl} W</b>${S.power.capUntil ? ` · UPS 維護剩 ${(S.power.capUntil - S.tick) * TICK_MIN} 分` : ''}</div>`;
+    // 冷卻
+    const c = S.cool, tp = Math.min(100, (c.supply - 25) / (THERMAL_MAX - 25) * 100);
+    $('#cooling').innerHTML = gauge(`供水 ${c.supply.toFixed(1)}°C（上限 ${THERMAL_MAX}°C）`, tp, c.supply >= 40 ? 'bad' : c.supply >= 36 ? 'warn' : 'good') +
+      `<div class="kv">回水 ${(c.supply + draw / 12).toFixed(1)}°C · 流量 <b class="${c.flow < 80 ? 'bad' : ''}">${c.flow} LPM</b> · ΔP ${c.dp.toFixed(1)} bar · Pump ${c.pumpFail ? '<b class="bad">2 故障</b>' : 'OK'}</div>`;
+    // Ceph / 網路
+    const ch = S.ceph.err ? 'HEALTH_ERR' : S.ceph.down ? 'HEALTH_WARN' : 'HEALTH_OK';
+    const ibBad = S.nodes.filter(n => n.faultKind === 'ib').map(n => n.name);
+    $('#storage').innerHTML = `<div class="kv">Ceph <b class="${ch === 'HEALTH_OK' ? 'good' : ch === 'HEALTH_WARN' ? 'warn' : 'bad'}">${ch}</b> · OSD ${S.ceph.total - S.ceph.down}/${S.ceph.total} up</div><div class="kv">InfiniBand NDR 400G：<b class="${ibBad.length ? 'warn' : 'good'}">${ibBad.length ? ibBad.join(',') + ' 抖動' : '全部 Active'}</b></div><div class="kv">失效節點 ${unavailableNodes()}/${FAIL_NODES_MAX}（達上限即 Game Over）</div>`;
+    // 事件
+    $('#incidents').innerHTML = S.incidents.length ? S.incidents.map(i => `<button class="incident sev-${i.sev}${i === selected ? ' sel' : ''}" data-inc="${i.id}" data-type="${i.type}"><span class="iid">#${i.id}</span> ${esc(i.title)}<small>${(S.tick - i.at) * TICK_MIN} 分鐘前 · 每 5 分鐘 SLA -${(i.impact * (1 + 0.1 * (S.level - 1))).toFixed(2)}%</small></button>`).join('') : '<div class="calm">目前沒有事件。☕ 等待時間推進，或趁機喝口咖啡。</div>';
+    // 動作
+    if (selected && S.incidents.includes(selected)) {
+      $('#act-title').textContent = `#${selected.id} 可執行的指令`;
+      $('#actions').innerHTML = selected.actions.map(a => {
+        const st = selected.done.has(a.id) ? 'done' : selected.tried.has(a.id) ? 'tried' : '';
+        return `<button class="action ${st}" data-id="${a.id}"><code>${esc(a.cmd)}</code>${a.cost > 1 ? `<small>約 ${a.cost * TICK_MIN} 分鐘</small>` : ''}</button>`;
+      }).join('');
+    } else { $('#act-title').textContent = '可執行的指令'; $('#actions').innerHTML = '<div class="calm">選一個事件來處理。</div>'; }
+    // 終端機
+    $('#terminal').innerHTML = S.term.map(e => `<div class="tl"><span class="prompt">[root@mgmt01 ~]#</span> <span class="cmd">${esc(e.cmd)}</span>\n${e.out ? esc(e.out) : '<span class="muted">(無輸出，指令成功)</span>'}${e.note ? `\n<span class="note ${e.note.kind}">» ${esc(e.note.msg)}</span>` : ''}</div>`).join('');
+    const term = $('#terminal'); term.scrollTop = term.scrollHeight;
+    // 回饋
+    const f = S.feedback, fb = $('#feedback');
+    if (f) {
+      fb.className = 'panel fb-' + f.kind; fb.hidden = false;
+      const dl = f.delta ? [f.delta.score ? `分數 ${f.delta.score > 0 ? '+' : ''}${f.delta.score}` : '', f.delta.sla ? `SLA ${f.delta.sla.toFixed(2)}%` : ''].filter(Boolean).join(' · ') : '';
+      fb.innerHTML = `<h3>${esc(f.title)}</h3>${dl ? `<div class="delta">${dl}</div>` : ''}<p>${esc(f.msg)}</p>${f.sol ? `<details${f.how === 'alt' ? ' open' : ''}><summary>標準處理流程</summary><ol>${f.sol.map(s => `<li><code>${esc(s)}</code></li>`).join('')}</ol></details>` : ''}`;
+    } else fb.hidden = true;
+    // 日誌
+    $('#log').innerHTML = S.log.slice(0, 14).map(l => { const d = G.date(l.t); return `<li class="${l.cls}"><span>${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}</span> ${esc(l.msg)}</li>`; }).join('');
+    // Game over
+    if (S.over) {
+      $('#gameover').hidden = false;
+      $('#go-reason').textContent = S.reason;
+      $('#go-stats').innerHTML = `撐了 <b>${Math.floor(S.tick * TICK_MIN / 60)} 小時 ${S.tick * TICK_MIN % 60} 分</b>（Lv.${S.level}）· 解決事件 <b>${S.resolved}</b> 起 · 錯誤操作 ${S.penalties} 次<br>${S.shiftDone ? '🌅 已完成夜班交接 · ' : ''}最終分數 <b id="go-score">${S.score}</b>${S.newBest ? ' <span class="newbest">🏆 新紀錄！</span>' : ''}`;
+      const b = loadBest(); $('#go-best').textContent = b ? `最高分：${b.score}（撐了 ${Math.floor(b.ticks * TICK_MIN / 60)}h${p2(b.ticks * TICK_MIN % 60)}m、解決 ${b.resolved} 起）` : '';
+    } else $('#gameover').hidden = true;
+  }
+  function gauge(label, pct, cls) { return `<div class="gauge ${cls}"><i style="width:${pct.toFixed(1)}%"></i><span>${esc(label)}</span></div>`; }
+
+  // ---------- 事件繫結 ----------
+  function start() {
+    if (params.get('seed')) rand = mulberry32(Number(params.get('seed')));
+    newState(); $('#start-overlay').hidden = true; $('#gameover').hidden = true; render();
+  }
+  document.addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.id === 'btn-start' || b.id === 'btn-restart') return start();
+    if (!S || S.over) return;
+    if (b.id === 'btn-wait') return advance(1);
+    if (b.id === 'btn-wait6') return advance(6);
+    if (b.classList.contains('incident')) { selected = S.incidents.find(i => i.id === Number(b.dataset.inc)); return render(); }
+    if (b.classList.contains('action') && selected) { const a = selected.actions.find(x => x.id === b.dataset.id); if (a) runAction(selected, a); }
+  });
+  document.addEventListener('keydown', e => { if (e.key === ' ' && S && !S.over && $('#start-overlay').hidden && e.target === document.body) { e.preventDefault(); advance(1); } });
+  const b0 = loadBest(); if (b0) $('#start-best').textContent = `目前最高分：${b0.score}`;
+
+  // ---------- 測試／除錯掛勾（不影響正常遊玩） ----------
+  window.HPC = {
+    G, get state() { return S; },
+    spawn(type, node) { const i = spawn(type, node); render(); return i && i.id; },
+    setAutoSpawn(v) { autoSpawn = !!v; },
+    select(id) { selected = S.incidents.find(i => i.id === id) || selected; render(); },
+    solution(id) { const i = S.incidents.find(x => x.id === id); return i ? DEFS[i.type].solution.slice() : null; },
+  };
+})();
