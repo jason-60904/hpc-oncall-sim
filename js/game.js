@@ -221,9 +221,15 @@
     S.over = true; S.reason = reason;
     const best = loadBest();
     S.newBest = !best || S.score > best.score;
-    if (S.newBest) localStorage.setItem(BEST_KEY, JSON.stringify({ score: S.score, ticks: S.tick, level: S.level, resolved: S.resolved }));
+    if (S.newBest) { try { localStorage.setItem(BEST_KEY, JSON.stringify({ score: S.score, ticks: S.tick, level: S.level, resolved: S.resolved })); } catch (e) { /* 無痕模式／配額滿／被封鎖：存不了最高分也要能顯示結束畫面 */ } }
   }
-  function loadBest() { try { return JSON.parse(localStorage.getItem(BEST_KEY)); } catch (e) { return null; } }
+  function loadBest() {
+    try {
+      const b = JSON.parse(localStorage.getItem(BEST_KEY));
+      // 格式不對（被改壞、舊版殘留）就當作沒有紀錄，避免畫面出現 undefined／NaN
+      return b && typeof b === 'object' && ['score', 'ticks', 'resolved'].every(k => Number.isFinite(b[k])) ? b : null;
+    } catch (e) { return null; }
+  }
 
   // ---------- 事件 ----------
   function eligibleTypes() {
@@ -357,7 +363,8 @@
     const ch = S.ceph.err ? 'HEALTH_ERR' : S.ceph.down ? 'HEALTH_WARN' : 'HEALTH_OK';
     const ibBad = S.nodes.filter(n => n.faultKind === 'ib').map(n => n.name);
     $('#storage').innerHTML = `<div class="kv">Ceph <b class="${ch === 'HEALTH_OK' ? 'good' : ch === 'HEALTH_WARN' ? 'warn' : 'bad'}">${ch}</b> · OSD ${S.ceph.total - S.ceph.down}/${S.ceph.total} up</div><div class="kv">InfiniBand NDR 400G：<b class="${ibBad.length ? 'warn' : 'good'}">${ibBad.length ? ibBad.join(',') + ' 抖動' : '全部 Active'}</b></div><div class="kv">失效節點 ${unavailableNodes()}/${FAIL_NODES_MAX}（達上限即 Game Over）</div>`;
-    // 事件
+    // 事件（整塊重繪會讓鍵盤焦點掉到 body，先記下焦點在哪顆按鈕，重繪後還原）
+    const ae = document.activeElement, focusSel = ae && ae.matches && ae.matches('.incident[data-inc], .action[data-id]') ? (ae.classList.contains('incident') ? `.incident[data-inc="${ae.dataset.inc}"]` : `.action[data-id="${ae.dataset.id}"]`) : null;
     $('#incidents').innerHTML = S.incidents.length ? S.incidents.map(i => `<button class="incident sev-${i.sev}${i === selected ? ' sel' : ''}" data-inc="${i.id}" data-type="${i.type}"><span class="iid">#${i.id}</span> ${esc(i.title)}<small>${(S.tick - i.at) * TICK_MIN} 分鐘前 · 每 5 分鐘 SLA -${(i.impact * (1 + 0.1 * (S.level - 1))).toFixed(2)}%</small></button>`).join('') : '<div class="calm">目前沒有事件。☕ 等待時間推進，或趁機喝口咖啡。</div>';
     // 動作
     if (selected && S.incidents.includes(selected)) {
@@ -367,6 +374,7 @@
         return `<button class="action ${st}" data-id="${a.id}"><code>${esc(a.cmd)}</code>${a.cost > 1 ? `<small>約 ${a.cost * TICK_MIN} 分鐘</small>` : ''}</button>`;
       }).join('');
     } else { $('#act-title').textContent = '可執行的指令'; $('#actions').innerHTML = '<div class="calm">選一個事件來處理。</div>'; }
+    if (focusSel && document.activeElement !== document.querySelector(focusSel)) { const el = document.querySelector(focusSel); if (el) el.focus(); }
     // 終端機
     $('#terminal').innerHTML = S.term.map(e => `<div class="tl"><span class="prompt">[root@mgmt01 ~]#</span> <span class="cmd">${esc(e.cmd)}</span>\n${e.out ? esc(e.out) : '<span class="muted">(無輸出，指令成功)</span>'}${e.note ? `\n<span class="note ${e.note.kind}">» ${esc(e.note.msg)}</span>` : ''}</div>`).join('');
     const term = $('#terminal'); term.scrollTop = term.scrollHeight;
