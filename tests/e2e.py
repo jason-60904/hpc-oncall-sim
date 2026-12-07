@@ -133,6 +133,66 @@ def run(base, tag):
         page.click('#btn-restart')
         check('再來一局重置', not page.is_visible('#gameover') and st(page, 'tick') == 0 and page.inner_text('#best') != '—')
         check('全程無 console 錯誤', not errors, '; '.join(errors)[:300])
+
+        # ---- QA 補測：多 seed 完整局、壞掉的 localStorage、鍵盤焦點、手機尺寸 ----
+        INV = """() => { const S = HPC.state, bad = [];
+          if (!Number.isFinite(S.score)) bad.push('score'); if (!Number.isFinite(S.sla) || S.sla < 0 || S.sla > 100.0001) bad.push('sla ' + S.sla);
+          if (S.spares.gpu < 0 || S.spares.disk < 0) bad.push('spares'); if (!Number.isFinite(S.cool.supply)) bad.push('supply');
+          const ids = new Set(S.jobs.running.map(j => j.id)); S.nodes.forEach(n => { if (n.jobId && !ids.has(n.jobId)) bad.push('orphan ' + n.name); });
+          const t = document.body.innerText; if (/NaN|undefined|\\[object/.test(t)) bad.push('DOM 含 NaN/undefined'); return bad; }"""
+        errors.clear()
+        for seed in [101, 102, 103, 104, 105, 106]:
+            page.goto(f'{base}?seed={seed}'); page.click('#btn-start')
+            problems, steps = set(), 0
+            while not st(page, 'over') and steps < 300:
+                steps += 1
+                ids = open_incident_ids(page)
+                if ids:  # 用 DOM click（遊戲中途結束時，遮罩會擋住 Playwright 的真實點擊）
+                    page.evaluate(f'document.querySelector(\'.incident[data-inc="{ids[0]}"]\').click()')
+                    for aid in page.evaluate(f'HPC.solution({ids[0]})'):
+                        page.evaluate(f'(() => {{ const b = document.querySelector(\'#actions .action[data-id="{aid}"]\'); if (b) b.click() }})()')
+                else:
+                    page.evaluate('document.querySelector("#btn-wait6").click()')
+                problems.update(page.evaluate(INV))
+            check(f'seed={seed} 完整一局（解題 bot 玩到結束）不變式成立、無 NaN/undefined', st(page, 'over') and not problems and st(page, 'penalties') == 0, f'tick={st(page, "tick")} 解決={st(page, "resolved")} {sorted(problems)[:2]}')
+        check('多 seed 完整局無 console 錯誤', not errors, '; '.join(errors)[:200])
+
+        for v in ['5', '"abc"', '[]', '{}', '{"score":"x"}']:
+            page.goto(f'{base}?seed=3'); page.evaluate('v => localStorage.setItem("hpc-oncall-sim:best", v)', v); page.goto(f'{base}?seed=3')
+            txt = page.inner_text('#start-best'); page.click('#btn-start')
+            while not st(page, 'over'): page.click('#btn-wait6')
+            txt += page.inner_text('#go-best') + page.inner_text('#best')
+            check(f'壞掉的最高分紀錄 {v} 不會顯示 undefined/NaN', not any(w in txt for w in ['undefined', 'NaN', 'null', '目前最高分：x']), txt[:80])
+        page.evaluate('localStorage.clear()')
+
+        for label, script in [('setItem 丟例外（無痕／配額滿）', 'Storage.prototype.setItem = function () { throw new DOMException("quota", "QuotaExceededError") }'),
+                              ('localStorage 被封鎖', 'Object.defineProperty(window, "localStorage", { get() { throw new DOMException("denied", "SecurityError") } })')]:
+            c2 = br.new_context(); p2 = c2.new_page(); pe2 = []
+            p2.on('pageerror', lambda e: pe2.append(str(e)[:60])); p2.add_init_script(script)
+            p2.goto(f'{base}?seed=3'); p2.click('#btn-start')
+            n = 0
+            while not st(p2, 'over') and n < 100: p2.click('#btn-wait6'); n += 1
+            check(f'{label}：仍顯示 Game Over 畫面', p2.is_visible('#gameover') and not pe2, f'{pe2[:1]}')
+            p2.click('#btn-restart'); check(f'{label}：可以再玩一局', st(p2, 'tick') == 0 and not p2.is_visible('#gameover'))
+            c2.close()
+
+        c3 = br.new_context(viewport={'width': 1280, 'height': 900}); p3 = c3.new_page()
+        p3.goto(f'{base}?seed=7'); p3.click('#btn-start'); p3.evaluate('HPC.setAutoSpawn(false)')
+        inc = p3.evaluate("HPC.spawn('SLURMD')")
+        p3.focus(f'.incident[data-inc="{inc}"]'); p3.keyboard.press('Enter')
+        check('鍵盤：Enter 選事件後焦點仍在該事件按鈕', p3.evaluate('document.activeElement.classList.contains("incident")'))
+        p3.focus('#actions .action >> nth=0'); aid = p3.evaluate('document.activeElement.dataset.id'); p3.keyboard.press('Enter')
+        check('鍵盤：Enter 執行指令後焦點仍在同一個指令按鈕', p3.evaluate('document.activeElement.dataset.id') == aid, aid)
+        c3.close()
+
+        c4 = br.new_context(viewport={'width': 375, 'height': 812}, is_mobile=True, has_touch=True); p4 = c4.new_page()
+        p4.goto(f'{base}?seed=7'); w0 = p4.evaluate('document.documentElement.scrollWidth - document.documentElement.clientWidth')
+        p4.click('#btn-start'); p4.evaluate('HPC.setAutoSpawn(false)'); p4.evaluate("HPC.spawn('CEPH_DISK')"); p4.evaluate("HPC.spawn('IB')")
+        w1 = p4.evaluate('document.documentElement.scrollWidth - document.documentElement.clientWidth')
+        while not st(p4, 'over'): p4.click('#btn-wait6')
+        dlg = p4.evaluate('(() => { const d = document.querySelector("#gameover .dialog").getBoundingClientRect(); return [d.top, d.bottom, innerHeight] })()')
+        check('手機尺寸 375×812：無橫向捲動、結束畫面完整可見', w0 == 0 and w1 == 0 and dlg[0] >= 0 and dlg[1] <= dlg[2], f'{w0} {w1} {dlg}')
+        c4.close()
         br.close()
 
 for i, b in enumerate(sys.argv[1:]):
