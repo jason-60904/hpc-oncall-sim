@@ -326,17 +326,19 @@
       case 'diag': out = a.out(); if (inSol) inc.done.add(a.id); break;
       case 'info': out = a.out(); a.onDo && a.onDo(); break;
       case 'verify':
-        if (needsMet && (!a.ready || a.ready())) { out = a.out(); inc.done.add(a.id); }
+        if (needsMet && (!a.ready || a.ready())) { out = a.out(); inc.done.add(a.id); a.onDone && a.onDone(); }
         else { out = a.outBad(); st = 'notyet'; note = { kind: 'hint', msg: typeof a.hint === 'function' ? a.hint() : (a.hint || DEFAULT_HINT) }; }
         break;
       case 'act': {
         out = a.out();
         const e = needsMet ? null : (typeof a.early === 'function' ? a.early() : a.early) || GENERIC_EARLY;
-        if (!(e && e.partial)) { a.onDo && a.onDo(); inc.done.add(a.id); }
-        if (e) {
+        const blocked = a.blocked ? a.blocked() : null;   // 即使前置條件滿足，某些狀況下這個動作仍然不該做（例如復發後不能 RESUME）
+        const eff = blocked || e;
+        if (!(eff && eff.partial)) { a.onDo && a.onDo(); inc.done.add(a.id); }
+        if (eff) {
           st = 'bad';
-          const fresh = once(a.id, e, e.effect);
-          note = fresh ? { kind: 'bad', title: '⚠ 指令已執行，但有後果', msg: `指令已經執行了，但：${e.msg}${e.partial ? ' 這一步還不算完成，確認好之後要再執行一次。' : ''}` } : REPEAT;
+          const fresh = once(a.id, eff, eff.effect);
+          note = fresh ? { kind: 'bad', title: '⚠ 指令已執行，但有後果', msg: `指令已經執行了，但：${eff.msg}${eff.partial ? ' 這一步還不算完成，確認好之後要再執行一次。' : ''}` } : REPEAT;
         }
         break;
       }
@@ -386,8 +388,8 @@
   function render() {
     if (!S) return;
     const t = G.date(S.tick);
-    $('#clock').textContent = `${p2(t.getUTCHours())}:${p2(t.getUTCMinutes())}${S.half ? ':30' : ''}`;
-    const m = S.tick * TICK_MIN + S.half * TICK_MIN / 2; $('#elapsed').textContent = `${Math.floor(m / 60)}h${m % 1 ? Math.floor(m % 60) + '.5' : p2(m % 60)}m`;
+    $('#clock').textContent = `${p2(t.getUTCHours())}:${p2(t.getUTCMinutes())}`;
+    const m = S.tick * TICK_MIN; $('#elapsed').textContent = `經過 ${Math.floor(m / 60)}h${p2(m % 60)}m${S.half ? ' +2.5 分' : ''}`;
     $('#level').textContent = S.level;
     $('#score').textContent = S.score;
     const slaEl = $('#sla'); slaEl.textContent = S.sla.toFixed(2) + '%'; slaEl.className = S.sla < 93 ? 'bad' : S.sla < 97 ? 'warn' : 'good';
