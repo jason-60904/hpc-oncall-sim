@@ -19,9 +19,19 @@ def fresh(page, base, seed):
     page.click('#btn-start'); page.evaluate('HPC.setAutoSpawn(false)')
 
 def run_solution(page, inc_id):
+    # 照標準流程點；驗證類指令（等 job 跑完／重開機／backfill）還沒生效時，就再點一次（每點一次過 5 分鐘）
     page.click(f'.incident[data-inc="{inc_id}"]')
     for aid in page.evaluate(f'HPC.solution({inc_id})'):
-        page.click(f'#actions .action[data-id="{aid}"]')
+        for _ in range(120):
+            if not page.evaluate(f'(() => {{ const i = HPC.state.incidents.find(x => x.id == {inc_id}); return !!i && !i.done.has("{aid}") && !HPC.state.over }})()'): break
+            page.click(f'#actions .action[data-id="{aid}"]')
+
+def act(page, aid):
+    page.click(f'#actions .action[data-id="{aid}"]')
+def inc_of(page, inc_id, expr):
+    return page.evaluate(f'(() => {{ const i = HPC.state.incidents.find(x => x.id == {inc_id}); return i ? ({expr}) : null }})()')
+def node_of(page, name, expr):
+    return page.evaluate(f'(() => {{ const n = HPC.state.nodes.find(x => x.name == "{name}"); return {expr} }})()')
 
 def open_incident_ids(page):
     return page.evaluate('HPC.state.incidents.map(i => i.id)')
@@ -86,6 +96,8 @@ def run(base, tag):
         page.click(f'.incident[data-inc="{inc}"]'); page.click('#actions .action[data-id="dmesg"]')
         p0 = st(page, 'penalties'); page.click('#actions .action[data-id="cycle"]')
         check('沒 drain 就重開 → 懲罰', st(page, 'penalties') == p0 + 1 and 'drain' in page.inner_text('#feedback'))
+        check('被扣分的指令也真的執行了（終端機成功＝狀態成功）', inc_of(page, inc, 'i.done.has("cycle")') and '指令已經執行了' in page.inner_text('#feedback'))
+        check('被扣分的指令按鈕為紅色「已執行但被扣分」', page.locator('#actions .action[data-id="cycle"].bad').count() == 1 and '被扣分' in page.inner_text('#actions .action[data-id="cycle"]'))
         run_solution(page, inc)
         check('XID79 之後仍可正確解決', page.locator(f'.incident[data-inc="{inc}"]').count() == 0)
 
@@ -105,6 +117,103 @@ def run(base, tag):
                 page.screenshot(path=f'{SHOT_DIR}/{tag}_resolved_xid95.png', full_page=True)
         check('10 類事件零錯誤操作', st(page, 'penalties') == 0, st(page, 'penalties'))
         check('沒有因測試而 Game Over', not st(page, 'over'))
+
+        # 5b. 審題修正（2026-12-08）：止血動作一律生效、同因只扣一次、事件優先度與各題流程
+        fresh(page, base, 5)
+        # P0-1/P0-2：dmesg 之前就 drain → 立刻生效、不扣分
+        inc = page.evaluate("HPC.spawn('XID79', 'gpu06')"); page.click(f'.incident[data-inc="{inc}"]')
+        act(page, 'drain')
+        check('XID79 在 dmesg 之前就 drain：節點真的 DRAIN、零扣分', node_of(page, 'gpu06', 'n.drain') and st(page, 'penalties') == 0 and 'DRAIN' in page.inner_text('.node[data-node="gpu06"]'))
+        for a in ['dmesg', 'cycle', 'verify', 'resume']: act(page, a)
+        check('先 drain 之後照標準流程：事件解決、零扣分', page.locator(f'.incident[data-inc="{inc}"]').count() == 0 and st(page, 'penalties') == 0, st(page, 'penalties'))
+        # P0-3：連鎖扣分與重複點擊
+        inc = page.evaluate("HPC.spawn('XID79', 'gpu07')"); page.click(f'.incident[data-inc="{inc}"]')
+        act(page, 'cycle'); p1 = st(page, 'penalties'); act(page, 'drain'); act(page, 'dmesg'); act(page, 'verify'); act(page, 'resume')
+        check('一個錯誤（沒 drain 就重開）只扣一次，不連鎖；之後補做的步驟都算數、事件結案', p1 == 1 and st(page, 'penalties') == 1 and inc not in open_incident_ids(page), st(page, 'penalties'))
+        act_n = lambda aid, n: [act(page, aid) for _ in range(n)]
+        inc = page.evaluate("HPC.spawn('XID79', 'gpu08')"); page.click(f'.incident[data-inc="{inc}"]')
+        p0 = st(page, 'penalties'); act_n('reset', 3)
+        check('重複點同一個陷阱指令只扣一次', st(page, 'penalties') == p0 + 1 and 'bad' in page.get_attribute('#actions .action[data-id="reset"]', 'class'), st(page, 'penalties') - p0)
+        run_solution(page, inc)
+        # P0-1：太早 RESUME 不算完成、要重做
+        inc = page.evaluate("HPC.spawn('IB', 'gpu09')"); page.click(f'.incident[data-inc="{inc}"]')
+        for a in ['drain', 'resume']: act(page, a)
+        check('IB 沒驗證就 RESUME：已執行但不記完成（要驗證後重做）', not inc_of(page, inc, 'i.done.has("resume")') and st(page, 'penalties') >= 1)
+        run_solution(page, inc)
+        check('IB 補做驗證與 RESUME 後解決', inc not in open_incident_ids(page))
+        # CDU：先降功耗止血生效；倒數與優先度；CDU/UPS 互動
+        fresh(page, base, 11)
+        for _ in range(3): page.click('#btn-wait')
+        pw = page.evaluate("HPC.spawn('POWER')"); inc = page.evaluate("HPC.spawn('CDU')")
+        check('事件清單 CDU 置頂並顯示熱關機倒數', 'CDU' in page.inner_text('#incidents .incident >> nth=0') and '熱關機' in page.inner_text('#incidents .incident >> nth=0'))
+        check('CDU 事件出現時日誌有熱關機預警', '熱關機' in page.inner_text('#log'))
+        page.click(f'.incident[data-inc="{inc}"]'); act(page, 'pl500')
+        check('CDU 一開始就先 pl500（沒做 redfish）：立刻生效、零扣分', st(page, 'power.pl') == 500 and st(page, 'penalties') == 0)
+        act(page, 'redfish'); act(page, 'pump')
+        check('UPS 維護期間 CDU 維持降載即可結案（不必調回 700W）', inc not in open_incident_ids(page) and st(page, 'power.pl') == 500 and st(page, 'penalties') == 0)
+        # UPS 維護期間硬把功耗上限調回 700W → 被警告
+        fresh(page, base, 11)
+        for _ in range(3): page.click('#btn-wait')
+        pw = page.evaluate("HPC.spawn('POWER')"); inc = page.evaluate("HPC.spawn('CDU')"); page.click(f'.incident[data-inc="{inc}"]')
+        for a in ['redfish', 'pl500', 'pl700']: act(page, a)
+        check('UPS 維護期間把 pl 調回 700W：被警告（回饋提到 UPS）、扣分一次', 'UPS' in page.inner_text('#feedback') and st(page, 'penalties') == 1)
+        # XID94：不是黑洞；reboot ASAP 等 job 跑完；重開後要驗證
+        fresh(page, base, 11)
+        for _ in range(14): page.click('#btn-wait')
+        inc = page.evaluate("HPC.spawn('XID94', 'gpu05')")
+        check('XID94 不會把節點變成黑洞', node_of(page, 'gpu05', 'n.fault') is None and node_of(page, 'gpu05', '(n.blackhole || 0)') == 0)
+        page.click(f'.incident[data-inc="{inc}"]')
+        for a in ['dmesg', 'remap']: act(page, a)
+        busy, failed0 = node_of(page, 'gpu05', '!!n.jobId'), st(page, 'jobs.failed')
+        act(page, 'reboot')
+        check('scontrol reboot ASAP：節點先 DRAIN；有 job 時等它跑完、不殺 job、不立刻重開',
+              busy and node_of(page, 'gpu05', 'n.drain') and node_of(page, 'gpu05', '!!n.rebootReq') and st(page, 'jobs.failed') == failed0 and node_of(page, 'gpu05', 'HPC.state.tick >= n.rebootUntil'), f'busy={busy}')
+        act(page, 'remap2')
+        check('重開完成前驗證指令不算數（虛線、不扣分）', not inc_of(page, inc, 'i.done.has("remap2")') and st(page, 'penalties') == 0)
+        act(page, 'resume')
+        check('沒驗證就 RESUME：扣分且不記完成', not inc_of(page, inc, 'i.done.has("resume")') and st(page, 'penalties') == 1)
+        run_solution(page, inc)
+        check('XID94 驗證後 RESUME 結案', inc not in open_incident_ids(page))
+        # XID95：reboot 不判錯；failure flag → field diag → RMA
+        fresh(page, base, 5)
+        inc = page.evaluate("HPC.spawn('XID95', 'gpu03', {fail: false})"); page.click(f'.incident[data-inc="{inc}"]')
+        for a in ['dmesg', 'remap']: act(page, a)
+        check('XID95-A：Remapping Failure: No', 'Failure Occurred        : No' in page.inner_text('#terminal'))
+        run_solution(page, inc)
+        check('XID95-A：reboot（reset）→ 驗證 → RESUME 零扣分', inc not in open_incident_ids(page) and st(page, 'penalties') == 0, st(page, 'penalties'))
+        inc = page.evaluate("HPC.spawn('XID95', 'gpu04', {fail: true})"); page.click(f'.incident[data-inc="{inc}"]')
+        for a in ['dmesg', 'remap']: act(page, a)
+        check('XID95-B：Remapping Failure: Yes', 'Failure Occurred        : Yes' in page.inner_text('#terminal'))
+        p0 = st(page, 'penalties'); act(page, 'drain'); act(page, 'rma')
+        check('XID95-B：沒做 Field Diagnostic 就 RMA → 扣分一次', st(page, 'penalties') == p0 + 1 and 'Field Diagnostic' in page.inner_text('#feedback'))
+        run_solution(page, inc)
+        check('XID95-B：補上 Field Diagnostic 後結案', inc not in open_incident_ids(page))
+        # Ceph：safe-to-destroy 要等 backfill；destroy 為標準答案；--yes-i-really-mean-it 是陷阱
+        fresh(page, base, 11)
+        inc = page.evaluate("HPC.spawn('CEPH_DISK')"); page.click(f'.incident[data-inc="{inc}"]')
+        for a in ['detail', 'smart', 'out', 'safe']: act(page, a)
+        check('out 後馬上 safe-to-destroy → EBUSY（不算完成、不扣分）', 'EBUSY' in page.inner_text('#terminal') and not inc_of(page, inc, 'i.done.has("safe")') and st(page, 'penalties') == 0)
+        sol = page.evaluate(f'HPC.solution({inc})')
+        check('標準答案是 destroy（不含 --yes-i-really-mean-it）；帶旗標的 purge 只是陷阱', 'destroy' in sol and 'purge' not in sol and '--yes-i-really-mean-it' not in page.inner_text('#actions .action[data-id="destroy"]') and '--yes-i-really-mean-it' in page.inner_text('#actions .action[data-id="purge"]'), sol)
+        run_solution(page, inc)
+        check('Ceph 壞碟：等 backfill → destroy 結案、零扣分', inc not in open_incident_ids(page) and st(page, 'penalties') == 0)
+        inc = page.evaluate("HPC.spawn('CEPH_DAEMON')"); page.click(f'.incident[data-inc="{inc}"]')
+        for a in ['detail', 'smart', 'out']: act(page, a)
+        check('Ceph daemon 版 out：小扣分（可以更好），不是錯誤', st(page, 'penalties') == 1 and '可以更好' in page.inner_text('#feedback'))
+        run_solution(page, inc)
+        # SLURMD 不必 ping
+        inc = page.evaluate("HPC.spawn('SLURMD')"); page.click(f'.incident[data-inc="{inc}"]')
+        p0 = st(page, 'penalties'); sol = page.evaluate(f'HPC.solution({inc})'); run_solution(page, inc)
+        check('SLURMD 不 ping 也能結案（ping 不在標準流程）', inc not in open_incident_ids(page) and 'ping' not in sol and st(page, 'penalties') == p0, sol)
+        # HUNG 的解說不再說 requeue 會從 checkpoint 續跑
+        inc = page.evaluate("HPC.spawn('HUNG')"); run_solution(page, inc)
+        check('HUNG 解說：requeue 只是重新排隊，是否續跑看使用者腳本', '看使用者的腳本' in page.inner_text('#feedback'))
+        # UI：指令立即執行的說明、每個按鈕都有時間成本
+        inc = page.evaluate("HPC.spawn('IB')"); page.click(f'.incident[data-inc="{inc}"]')
+        check('指令區說明「按下去就立刻執行／有陷阱」', '立刻執行' in page.inner_text('#act-title') and '陷阱' in page.inner_text('.legend'))
+        check('每個指令按鈕都顯示所需時間', all('分鐘' in t for t in page.locator('#actions .action').all_inner_texts()))
+        act(page, 'ibstat'); act(page, 'verify')
+        check('尚未生效的驗證指令外觀不同於完成（虛線 notyet）', page.locator('#actions .action[data-id="verify"].notyet').count() == 1 and page.locator('#actions .action[data-id="ibstat"].done').count() == 1)
 
         # 6. 難度隨時間上升 + 7. Game Over
         fresh(page, base, 3); page.evaluate('HPC.setAutoSpawn(true)')
@@ -150,7 +259,7 @@ def run(base, tag):
                 if ids:  # 用 DOM click（遊戲中途結束時，遮罩會擋住 Playwright 的真實點擊）
                     page.evaluate(f'document.querySelector(\'.incident[data-inc="{ids[0]}"]\').click()')
                     for aid in page.evaluate(f'HPC.solution({ids[0]})'):
-                        page.evaluate(f'(() => {{ const b = document.querySelector(\'#actions .action[data-id="{aid}"]\'); if (b) b.click() }})()')
+                        page.evaluate(f'(() => {{ for (let k = 0; k < 120; k++) {{ const i = HPC.state.incidents.find(x => x.id == {ids[0]}); if (!i || i.done.has("{aid}") || HPC.state.over) break; const b = document.querySelector(\'#actions .action[data-id="{aid}"]\'); if (!b) break; b.click() }} }})()')
                 else:
                     page.evaluate('document.querySelector("#btn-wait6").click()')
                 problems.update(page.evaluate(INV))

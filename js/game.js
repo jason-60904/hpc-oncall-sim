@@ -68,15 +68,28 @@
     // --- 節點操作 ---
     faultNode(name, inc, kind) { const nd = G.node(name); nd.fault = inc.id; nd.faultKind = kind; G.failJobsOn(name, kind === 'ib' ? 'NCCL error (IB link down)' : 'GPU XID error'); },
     drainNode(name, reason) { const nd = G.node(name); nd.drain = true; nd.reason = reason; },
-    resumeNode(name, keepFault) { const nd = G.node(name); nd.drain = false; nd.down = false; nd.reason = ''; if (!keepFault) { nd.fault = null; nd.faultKind = null; nd.blackhole = 0; } },
+    resumeNode(name, keepFault) { const nd = G.node(name); nd.drain = false; nd.down = false; nd.reason = ''; nd.rebootReq = null; if (!keepFault) { nd.fault = null; nd.faultKind = null; nd.blackhole = 0; } },
     rebootNode(name, ticks, resumeAfter) {
       const nd = G.node(name); G.failJobsOn(name, 'node rebooted');
       nd.rebootUntil = S.tick + ticks;
       if (resumeAfter) G.later(ticks, () => { if (!nd.rma) { nd.drain = false; nd.reason = ''; } G.log(`${name} 重開機完成${resumeAfter ? '，已自動 RESUME' : ''}`); });
     },
+    // scontrol reboot ASAP：立刻加 DRAIN，等節點上的 job 跑完（idle）才重開；nextstate=DOWN 開機後維持 DOWN，要驗證後再 RESUME。
+    rebootASAP(name, ticks, next, onBooted) {
+      const nd = G.node(name);
+      nd.drain = true; nd.reason = 'Reboot ASAP'; nd.rebootReq = { ticks, next, onBooted };
+      G.log(`${name}：scontrol reboot ASAP 已受理。先 DRAIN（不再派新 job），等上面的 job 跑完才會重開。`);
+      startPendingReboot(nd);
+    },
+    // 冷卻失效時，依目前熱負載估算還剩幾個 tick 會到熱保護上限（沒故障回 null）
+    coolEta() {
+      if (!S.cool.pumpFail) return null;
+      const slope = Math.max(0.15, (G.totalDraw() - 85) / 20);
+      return Math.max(0, Math.ceil((THERMAL_MAX - S.cool.supply) / slope));
+    },
     rmaNode(name) {
       const nd = G.node(name); nd.drain = true; nd.rma = true; nd.reason = 'RMA';
-      const back = () => { nd.rma = false; nd.drain = false; nd.reason = ''; nd.fault = null; nd.faultKind = null; };
+      const back = () => { nd.rma = false; nd.down = false; nd.drain = false; nd.reason = ''; nd.fault = null; nd.faultKind = null; };
       if (S.spares.gpu > 0) { S.spares.gpu--; nd.rebootUntil = S.tick + 3; G.later(3, () => { back(); G.log(`${name} 換卡完成：nvidia-smi 8 張 H200 正常，已 RESUME`, 'good'); }); }
       else { G.later(24, () => { back(); S.spares.gpu++; G.log(`原廠 RMA 回件：${name} 換卡完成並 RESUME，另補 1 張備品`, 'good'); }); }
     },
@@ -102,7 +115,7 @@
     },
     failAllRunning(why) { S.jobs.running.slice().forEach(j => G.failJobsOn(j.nodes[0], why)); },
     pickHealthyJob() { const c = S.jobs.running.filter(j => !j.hung && j.n >= 2); return c.length ? G.pick(c) : null; },
-    requeueJob(j) { G.releaseJob(j); j.hung = false; j.nodes = []; S.jobs.pending.unshift(j); G.log(`Job ${j.id} 已 requeue，將從 checkpoint 繼續`, 'good'); },
+    requeueJob(j) { G.releaseJob(j); j.hung = false; j.nodes = []; S.jobs.pending.unshift(j); G.log(`Job ${j.id} 已 requeue，放回佇列重新排隊（會不會從 checkpoint 續跑，要看使用者的腳本）`, 'good'); },
     cancelJob(j) { G.releaseJob(j); S.jobs.cancelled++; G.log(`Job ${j.id} 已取消`); },
     cancelUserJobs(user) { S.jobs.running.filter(x => x.user === user).forEach(x => G.cancelJob(x)); S.jobs.pending = S.jobs.pending.filter(x => x.user !== user); },
     resolve(inc, how) { resolveIncident(inc, how); },
@@ -116,7 +129,7 @@
       nodes: Array.from({ length: NODE_COUNT }, (_, i) => ({ name: 'gpu' + p2(i + 1), drain: false, down: false, rebootUntil: 0, fault: null, faultKind: null, jobId: null, reason: '', rma: false })),
       jobs: { running: [], pending: [], nextId: 48201, done: 0, failed: 0, cancelled: 0 },
       power: { cap: BASE_CAP, pl: 700, capUntil: 0 },
-      cool: { supply: 32.4, flow: 120, dp: 1.1, pumpFail: false },
+      cool: { supply: 32.4, flow: 120, dp: 1.1, pumpFail: false, warnLv: 0 },
       ceph: { down: 0, total: 24, err: false },
       spares: { gpu: 1, disk: 1 },
       incidents: [], nextInc: 1, resolved: 0, penalties: 0, log: [], term: [], feedback: null,
@@ -130,6 +143,17 @@
   function newJob() {
     const r = rand(), n = r < 0.4 ? 1 : r < 0.72 ? 2 : r < 0.93 ? 3 : 4;
     S.jobs.pending.push({ id: S.jobs.nextId++, user: G.pick(USERS), name: G.pick(JOBNAMES), n, dur: G.int(10, 40), elapsed: 0, nodes: [], hung: false });
+  }
+  function startPendingReboot(nd) {
+    const r = nd.rebootReq;
+    if (!r || nd.jobId || S.tick < nd.rebootUntil) return;
+    nd.rebootReq = null; nd.rebootUntil = S.tick + r.ticks;
+    G.log(`${nd.name} 已經閒置，開始重開機`);
+    G.later(r.ticks, () => {
+      if (r.next === 'DOWN') { nd.drain = false; nd.down = true; nd.reason = 'Reboot ASAP (nextstate=DOWN)'; } else { nd.drain = false; nd.reason = ''; }
+      r.onBooted && r.onBooted();
+      G.log(`${nd.name} 重開機完成${r.next === 'DOWN' ? '，狀態維持 DOWN：驗證沒問題再 RESUME' : ''}`);
+    });
   }
   function schedulable(nd) { return !nd.drain && !nd.down && S.tick >= nd.rebootUntil && !nd.jobId && !nd.failedNow; }
   function schedule(initial) {
@@ -181,6 +205,7 @@
     });
     if (S.jobs.pending.length < 7 && rand() < 0.55) newJob();
     if (S.jobs.pending.length < 3) newJob();
+    S.nodes.forEach(startPendingReboot);
     schedule();
     // 環境：電力
     const draw = G.totalDraw();
@@ -194,6 +219,8 @@
     const c = S.cool;
     if (c.pumpFail) { c.flow = 55; c.dp = 0.6; c.supply += Math.max(0.15, (draw - 85) / 20); }
     else { c.flow = 118 + G.int(0, 4); c.dp = 1.1; const target = 32 + Math.max(0, draw - 60) / 60; c.supply += (target - c.supply) * 0.35; }
+    if (c.supply < 36) c.warnLv = 0;
+    [38, 41, 43].forEach(lv => { if (c.pumpFail && c.supply >= lv && c.warnLv < lv) { c.warnLv = lv; G.log(`🔥 冷卻液供水 ${c.supply.toFixed(1)}°C（≥ ${lv}°C）！預估約 ${G.coolEta() * TICK_MIN} 分鐘後熱關機，CDU 事件請優先處理`, 'bad'); } });
     // 事件持續造成 SLA 損失
     const mult = 1 + 0.1 * (S.level - 1);
     S.incidents.forEach(i => { S.sla = Math.max(0, S.sla - i.impact * mult); });
@@ -251,9 +278,9 @@
     for (const t of types) { r -= DEFS[t].weight; if (r <= 0) return spawn(t); }
     return spawn(types[types.length - 1]);
   }
-  function spawn(type, nodeName) {
+  function spawn(type, nodeName, flags) {
     const d = DEFS[type]; if (!d) throw new Error('unknown incident ' + type);
-    const inc = { id: S.nextInc++, type, at: S.tick, flags: {}, done: new Set(), tried: new Set(), impact: d.impact, sev: d.sev };
+    const inc = { id: S.nextInc++, type, at: S.tick, flags: Object.assign({}, flags), done: new Set(), tried: new Set(), penalized: new Set(), status: {}, impact: d.impact, sev: d.sev };
     if (d.needsNode) {
       const c = candidateNodes(); if (!c.length) return null;
       const busy = c.filter(n => n.jobId);
@@ -266,43 +293,64 @@
     S.incidents.push(inc);
     if (!selected || !S.incidents.includes(selected)) selected = inc;
     G.log(`🚨 新事件 #${inc.id}：${inc.title}`, 'warn');
+    if (S.incidents.length > 1) G.log(`⚠ 現在同時有 ${S.incidents.length} 件事：先處理會損壞設備、或造成大範圍停機的（🔥 CDU 冷卻、⚡ 電力），再處理單一節點的問題。事件清單已照優先度排序。`, 'warn');
     return inc;
   }
   function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
-  const GENERIC_EARLY = { sla: 0.4, score: 80, msg: '還沒確認狀況就動手：這一步的前置條件（診斷／前一個處理步驟）還沒完成。先查清楚根因再處理。' };
+  const GENERIC_EARLY = { sla: 0.4, score: 80, msg: '前置條件（診斷／前一個處理步驟）還沒完成，建議先查清楚根因再處理。' };
+  const DEFAULT_HINT = '還沒修好，所以現在看到的是故障狀態（這一步不扣分，等前面的步驟做完再來確認）。';
+  const solOf = inc => { const s = DEFS[inc.type].solution; return typeof s === 'function' ? s(inc) : s; };
+  const prioOf = inc => DEFS[inc.type].prio === undefined ? 3 : DEFS[inc.type].prio;
 
+  // 指令一律「真的執行」，終端機輸出與狀態一致；順序不佳只是額外扣分。
+  //   act：needs 未完成 → 照樣套用 onDo，另外扣分一次並套用 early.effect；early.partial = true 的指令（例如 RESUME）
+  //        代表「放行了但其實沒修好」，只套用 early.effect、不記為完成，驗證後要再做一次。
+  //   同一個原因（同一事件、同一指令）只扣一次，重複點擊不會再扣。
   function runAction(inc, a) {
     if (S.over || !S.incidents.includes(inc)) return;
-    const d = DEFS[inc.type];
+    const d = DEFS[inc.type], sol = solOf(inc);
     const needsMet = (a.needs || []).every(id => inc.done.has(id));
-    const inSol = d.solution.includes(a.id);
-    let out = '', note = null, cls = '';
+    const inSol = sol.includes(a.id);
+    let out = '', note = null, st = 'ok';
     const sla0 = S.sla, score0 = S.score;
+    const once = (key, p, eff) => { if (inc.penalized.has(key)) return false; inc.penalized.add(key); G.penalize(p); eff && eff(); inc.mistakes = (inc.mistakes || 0) + 1; return true; };
+    const REPEAT = { kind: 'warn', title: 'ℹ 同一個原因，不重複扣分', msg: '這個指令剛才已經扣過分了，同一個原因只扣一次。想補救的話，請回頭做還沒完成的前置步驟。' };
     switch (a.kind) {
       case 'diag': out = a.out(); if (inSol) inc.done.add(a.id); break;
-      case 'info': out = a.out(); if (a.onDo) a.onDo(); break;
+      case 'info': out = a.out(); a.onDo && a.onDo(); break;
       case 'verify':
-        if (needsMet) { out = a.out(); inc.done.add(a.id); } else { out = a.outBad(); note = { kind: 'hint', msg: '狀態還沒恢復——前面的處理步驟還沒做完。' }; }
+        if (needsMet && (!a.ready || a.ready())) { out = a.out(); inc.done.add(a.id); }
+        else { out = a.outBad(); st = 'notyet'; note = { kind: 'hint', msg: typeof a.hint === 'function' ? a.hint() : (a.hint || DEFAULT_HINT) }; }
         break;
-      case 'act':
+      case 'act': {
         out = a.out();
-        if (needsMet) { a.onDo && a.onDo(); inc.done.add(a.id); }
-        else { const e = a.early || GENERIC_EARLY; G.penalize(e); e.effect && e.effect(); note = { kind: 'bad', msg: e.msg }; cls = 'bad'; }
+        const e = needsMet ? null : (typeof a.early === 'function' ? a.early() : a.early) || GENERIC_EARLY;
+        if (!(e && e.partial)) { a.onDo && a.onDo(); inc.done.add(a.id); }
+        if (e) {
+          st = 'bad';
+          const fresh = once(a.id, e, e.effect);
+          note = fresh ? { kind: 'bad', title: '⚠ 指令已執行，但有後果', msg: `指令已經執行了，但：${e.msg}${e.partial ? ' 這一步還不算完成，確認好之後要再執行一次。' : ''}` } : REPEAT;
+        }
+        break;
+      }
+      case 'warn':   // 能做、但不必要：照樣執行，小扣分一次
+        out = a.out(); a.onDo && a.onDo(); st = 'warn';
+        note = once(a.id, a.penalty) ? { kind: 'warn', msg: `指令已經執行了。${a.penalty.msg}` } : REPEAT;
         break;
       case 'bad':
-        out = a.out(); G.penalize(a.penalty); a.penalty.effect && a.penalty.effect(); note = { kind: 'bad', msg: a.penalty.msg }; cls = 'bad';
+        out = a.out(); st = 'bad';
+        note = once(a.id, a.penalty, a.penalty.effect) ? { kind: 'bad', msg: a.penalty.msg } : REPEAT;
         break;
       case 'alt':
-        out = a.out();
-        if (needsMet) { a.onDo && a.onDo(); G.penalize(a.penalty); note = { kind: 'warn', msg: a.penalty.msg }; inc.altResolved = true; }
-        else { G.penalize(GENERIC_EARLY); note = { kind: 'bad', msg: GENERIC_EARLY.msg }; cls = 'bad'; }
+        out = a.out(); a.onDo && a.onDo(); inc.altResolved = true; st = 'warn';
+        note = once(a.id, a.penalty) ? { kind: 'warn', msg: a.penalty.msg } : REPEAT;
         break;
     }
-    inc.tried.add(a.id);
-    if (cls === 'bad') inc.mistakes = (inc.mistakes || 0) + 1;
+    inc.tried.add(a.id); inc.status[a.id] = st;
     pushTerm(a.cmd, out, note);
-    if (note) S.feedback = { kind: note.kind, title: note.kind === 'bad' ? '❌ 錯誤操作' : note.kind === 'warn' ? '⚠ 可以更好' : '💡 提示', msg: note.msg, delta: { sla: S.sla - sla0, score: S.score - score0 } };
-    if (S.incidents.includes(inc) && (inc.altResolved || d.solution.every(id => inc.done.has(id)))) resolveIncident(inc, inc.altResolved ? 'alt' : 'ok');
+    if (note) S.feedback = { kind: note.kind, title: note.title || (note.kind === 'bad' ? '❌ 錯誤操作' : note.kind === 'warn' ? '⚠ 可以更好' : '💡 提示'), msg: note.msg, delta: { sla: S.sla - sla0, score: S.score - score0 } };
+    const waived = d.waived ? d.waived(G, inc) : [];
+    if (S.incidents.includes(inc) && (inc.altResolved || sol.every(id => inc.done.has(id) || waived.includes(id)))) resolveIncident(inc, inc.altResolved ? 'alt' : 'ok');
     advance(a.cost || 1);
   }
   function resolveIncident(inc, how) {
@@ -316,8 +364,8 @@
     const speed = Math.max(0.5, 1.5 - 0.05 * el);
     let bonus = Math.round((150 + 60 * S.level) * speed * (how === 'alt' ? 0.3 : 1));
     S.score += bonus; S.resolved++;
-    const sol = d.solution.map(id => inc.actions.find(a => a.id === id).cmd);
-    S.feedback = { kind: 'good', title: `✅ 已解決：${inc.title}`, msg: d.explain, sol, delta: { score: bonus }, how };
+    const sol = solOf(inc).map(id => inc.actions.find(a => a.id === id).cmd);
+    S.feedback = { kind: 'good', title: `✅ 已解決：${inc.title}`, msg: typeof d.explain === 'function' ? d.explain(inc) : d.explain, sol, delta: { score: bonus }, how };
     G.log(`✅ 事件 #${inc.id} 解決（+${bonus} 分，用時 ${el * TICK_MIN} 分鐘）`, 'good');
   }
 
@@ -342,7 +390,7 @@
     $('#nodes').innerHTML = S.nodes.map(n => {
       const st = G.slurmState(n); const j = n.jobId && S.jobs.running.find(x => x.id === n.jobId);
       const util = j ? (j.hung ? 0 : 88 + (j.id * 7 + S.tick * 3 + parseInt(n.name.slice(3))) % 12) : 0;
-      const flag = n.fault ? (n.faultKind === 'ib' ? '🔌' : n.faultKind === 'slurmd' ? '💀' : '⚠') : n.rma ? '📦' : '';
+      const flag = n.fault ? (n.faultKind === 'ib' ? '🔌' : n.faultKind === 'slurmd' ? '💀' : '⚠') : n.rma ? '📦' : n.rebootReq ? '🔄' : '';
       return `<div class="node st-${st.toLowerCase()}${n.fault ? ' fault' : ''}" data-node="${n.name}" title="${esc(n.reason || '')}"><div class="nn">${n.name} <span class="flag">${flag}</span></div><div class="ns">${st}${j ? ' · ' + j.id : ''}</div><div class="bar"><i style="width:${util}%"></i></div><div class="nu">GPU ${util}%</div></div>`;
     }).join('');
     // Slurm
@@ -365,13 +413,15 @@
     $('#storage').innerHTML = `<div class="kv">Ceph <b class="${ch === 'HEALTH_OK' ? 'good' : ch === 'HEALTH_WARN' ? 'warn' : 'bad'}">${ch}</b> · OSD ${S.ceph.total - S.ceph.down}/${S.ceph.total} up</div><div class="kv">InfiniBand NDR 400G：<b class="${ibBad.length ? 'warn' : 'good'}">${ibBad.length ? ibBad.join(',') + ' 抖動' : '全部 Active'}</b></div><div class="kv">失效節點 ${unavailableNodes()}/${FAIL_NODES_MAX}（達上限即 Game Over）</div>`;
     // 事件（整塊重繪會讓鍵盤焦點掉到 body，先記下焦點在哪顆按鈕，重繪後還原）
     const ae = document.activeElement, focusSel = ae && ae.matches && ae.matches('.incident[data-inc], .action[data-id]') ? (ae.classList.contains('incident') ? `.incident[data-inc="${ae.dataset.inc}"]` : `.action[data-id="${ae.dataset.id}"]`) : null;
-    $('#incidents').innerHTML = S.incidents.length ? S.incidents.map(i => `<button class="incident sev-${i.sev}${i === selected ? ' sel' : ''}" data-inc="${i.id}" data-type="${i.type}"><span class="iid">#${i.id}</span> ${esc(i.title)}<small>${(S.tick - i.at) * TICK_MIN} 分鐘前 · 每 5 分鐘 SLA -${(i.impact * (1 + 0.1 * (S.level - 1))).toFixed(2)}%</small></button>`).join('') : '<div class="calm">目前沒有事件。☕ 等待時間推進，或趁機喝口咖啡。</div>';
+    $('#incidents').innerHTML = S.incidents.length ? S.incidents.slice().sort((x, y) => prioOf(x) - prioOf(y) || x.id - y.id).map(i => `<button class="incident sev-${i.sev}${i === selected ? ' sel' : ''}" data-inc="${i.id}" data-type="${i.type}"><span class="iid">#${i.id}</span> ${esc(i.title)}<small>${(S.tick - i.at) * TICK_MIN} 分鐘前 · 每 5 分鐘 SLA -${(i.impact * (1 + 0.1 * (S.level - 1))).toFixed(2)}%${i.type === 'CDU' && G.coolEta() !== null ? ` · <b class="bad">🔥 最優先：預估 ${G.coolEta() * TICK_MIN} 分鐘後熱關機</b>` : ''}</small></button>`).join('') : '<div class="calm">目前沒有事件。☕ 等待時間推進，或趁機喝口咖啡。</div>';
     // 動作
     if (selected && S.incidents.includes(selected)) {
-      $('#act-title').textContent = `#${selected.id} 可執行的指令`;
+      $('#act-title').textContent = `#${selected.id} 🛠 一次執行一個指令（按下去就立刻執行）`;
+      const LABEL = { done: '✓ 已完成', bad: '✗ 已執行但被扣分', warn: '⚠ 已執行，可以更好', notyet: '… 尚未生效', tried: '已看過' };
       $('#actions').innerHTML = selected.actions.map(a => {
-        const st = selected.done.has(a.id) ? 'done' : selected.tried.has(a.id) ? 'tried' : '';
-        return `<button class="action ${st}" data-id="${a.id}"><code>${esc(a.cmd)}</code>${a.cost > 1 ? `<small>約 ${a.cost * TICK_MIN} 分鐘</small>` : ''}</button>`;
+        const s0 = selected.status[a.id];
+        const st = s0 === 'bad' ? 'bad' : s0 === 'warn' ? 'warn' : s0 === 'notyet' ? 'notyet' : selected.done.has(a.id) ? 'done' : selected.tried.has(a.id) ? 'tried' : '';
+        return `<button class="action ${st}" data-id="${a.id}"${st ? ` title="${LABEL[st]}"` : ''}><code>${esc(a.cmd)}</code><small>約 ${(a.cost || 1) * TICK_MIN} 分鐘${st ? ` · ${LABEL[st]}` : ''}</small></button>`;
       }).join('');
     } else { $('#act-title').textContent = '可執行的指令'; $('#actions').innerHTML = '<div class="calm">選一個事件來處理。</div>'; }
     if (focusSel && document.activeElement !== document.querySelector(focusSel)) { const el = document.querySelector(focusSel); if (el) el.focus(); }
@@ -417,9 +467,9 @@
   // ---------- 測試／除錯掛勾（不影響正常遊玩） ----------
   window.HPC = {
     G, get state() { return S; },
-    spawn(type, node) { const i = spawn(type, node); render(); return i && i.id; },
+    spawn(type, node, flags) { const i = spawn(type, node, flags); render(); return i && i.id; },
     setAutoSpawn(v) { autoSpawn = !!v; },
     select(id) { selected = S.incidents.find(i => i.id === id) || selected; render(); },
-    solution(id) { const i = S.incidents.find(x => x.id === id); return i ? DEFS[i.type].solution.slice() : null; },
+    solution(id) { const i = S.incidents.find(x => x.id === id); return i ? solOf(i).slice() : null; },
   };
 })();
