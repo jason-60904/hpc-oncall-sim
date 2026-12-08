@@ -124,16 +124,23 @@ def run(base, tag):
         inc = page.evaluate("HPC.spawn('XID79', 'gpu06')"); page.click(f'.incident[data-inc="{inc}"]')
         act(page, 'drain')
         check('XID79 在 dmesg 之前就 drain：節點真的 DRAIN、零扣分', node_of(page, 'gpu06', 'n.drain') and st(page, 'penalties') == 0 and 'DRAIN' in page.inner_text('.node[data-node="gpu06"]'))
-        for a in ['dmesg', 'cycle', 'verify', 'resume']: act(page, a)
+        for a in ['dmesg', 'cycle']: act(page, a)
+        act(page, 'verify')
+        check('power cycle 後馬上 nvidia-smi：節點還在開機，驗證不算數、不扣分', not inc_of(page, inc, 'i.done.has("verify")') and st(page, 'penalties') == 0 and 'notyet' in page.get_attribute('#actions .action[data-id="verify"]', 'class'))
+        page.click('#btn-wait'); act(page, 'verify')
+        check('等過開機時間後再驗證：通過', inc_of(page, inc, 'i.done.has("verify")'))
+        act(page, 'resume')
         check('先 drain 之後照標準流程：事件解決、零扣分', page.locator(f'.incident[data-inc="{inc}"]').count() == 0 and st(page, 'penalties') == 0, st(page, 'penalties'))
         # P0-3：連鎖扣分與重複點擊
         inc = page.evaluate("HPC.spawn('XID79', 'gpu07')"); page.click(f'.incident[data-inc="{inc}"]')
-        act(page, 'cycle'); p1 = st(page, 'penalties'); act(page, 'drain'); act(page, 'dmesg'); act(page, 'verify'); act(page, 'resume')
+        act(page, 'cycle'); p1 = st(page, 'penalties'); act(page, 'drain'); act(page, 'dmesg'); act(page, 'verify'); act(page, 'verify'); act(page, 'resume')
         check('一個錯誤（沒 drain 就重開）只扣一次，不連鎖；之後補做的步驟都算數、事件結案', p1 == 1 and st(page, 'penalties') == 1 and inc not in open_incident_ids(page), st(page, 'penalties'))
         act_n = lambda aid, n: [act(page, aid) for _ in range(n)]
         inc = page.evaluate("HPC.spawn('XID79', 'gpu08')"); page.click(f'.incident[data-inc="{inc}"]')
-        p0 = st(page, 'penalties'); act_n('reset', 3)
-        check('重複點同一個陷阱指令只扣一次', st(page, 'penalties') == p0 + 1 and 'bad' in page.get_attribute('#actions .action[data-id="reset"]', 'class'), st(page, 'penalties') - p0)
+        p0 = st(page, 'penalties'); s0 = st(page, 'sla'); act_n('reset', 3); act_n('slurmd', 2)
+        check('XID79 的 nvidia-smi -r／restart slurmd 是參考指令：重複點也不扣分', st(page, 'penalties') == p0, st(page, 'penalties') - p0)
+        act(page, 'drain'); p1 = st(page, 'penalties'); act_n('resume', 3)
+        check('重複點同一個會扣分的指令（沒驗證就 RESUME）只扣一次', st(page, 'penalties') == p1 + 1 and 'bad' in page.get_attribute('#actions .action[data-id="resume"]', 'class'), st(page, 'penalties') - p1)
         run_solution(page, inc)
         # P0-1：太早 RESUME 不算完成、要重做
         inc = page.evaluate("HPC.spawn('IB', 'gpu09')"); page.click(f'.incident[data-inc="{inc}"]')
@@ -214,6 +221,31 @@ def run(base, tag):
         check('每個指令按鈕都顯示所需時間', all('分鐘' in t for t in page.locator('#actions .action').all_inner_texts()))
         act(page, 'ibstat'); act(page, 'verify')
         check('尚未生效的驗證指令外觀不同於完成（虛線 notyet）', page.locator('#actions .action[data-id="verify"].notyet').count() == 1 and page.locator('#actions .action[data-id="ibstat"].done').count() == 1)
+
+        # 5c. 回歸：HUNG 事件 scancel -u → requeue → State=DOWN 不可丟例外；隨機亂點不可有例外／NaN
+        fresh(page, base, 11)
+        for _ in range(14): page.click('#btn-wait')
+        inc = page.evaluate("HPC.spawn('HUNG')"); page.click(f'.incident[data-inc="{inc}"]')
+        for a in ['scanceluser', 'requeue', 'down']: act(page, a)  # 與 review 的 repro6 相同順序
+        check('HUNG：scancel -u → requeue → State=DOWN 不會當掉，遊戲可繼續', st(page, 'tick') > 0 and not page.evaluate('/NaN|undefined/.test(document.body.innerText)'))
+        page.click('#btn-wait')
+        FUZZ = """(seed) => { let r = seed * 7919; const R = () => { r = (r * 1103515245 + 12345) & 0x7fffffff; return r / 0x7fffffff }; const S = HPC.state;
+          for (let t = 0; t < 250 && !S.over; t++) {
+            if (S.incidents.length && R() < 0.8) { const inc = S.incidents[Math.floor(R() * S.incidents.length)]; HPC.select(inc.id); const a = inc.actions[Math.floor(R() * inc.actions.length)];
+              document.querySelector('#actions .action[data-id="' + a.id + '"]').click(); }
+            else document.querySelector('#btn-wait').click();
+            const ids = new Set(S.jobs.running.map(j => j.id)); const orphan = S.nodes.some(n => n.jobId && !ids.has(n.jobId));
+            if (![S.score, S.sla, S.cool.supply].every(Number.isFinite) || S.sla < 0 || S.sla > 100.0001 || orphan) return 'invariant tick=' + S.tick;
+            if (/NaN|undefined|\\[object/.test(document.body.innerText)) return 'DOM NaN/undefined';
+          } return ''; }"""
+        bad, n_over = [], 0
+        for seed in range(1, 41):
+            n_err = len(errors)
+            fresh(page, base, seed)
+            res = page.evaluate(FUZZ, seed)
+            if len(errors) > n_err: res = res or ('例外: ' + errors[-1][:80])
+            if res: bad.append(f'seed {seed}: {res}')
+        check('隨機亂點 40 局：無例外、無 NaN、狀態不變式成立', not bad, '; '.join(bad)[:200])
 
         # 6. 難度隨時間上升 + 7. Game Over
         fresh(page, base, 3); page.evaluate('HPC.setAutoSpawn(true)')
