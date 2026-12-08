@@ -46,7 +46,7 @@
   }
   const NOOUT = '';   // scontrol update / reboot 成功時沒有輸出
   function scontrolNode(G, n, state, reason) {
-    return `NodeName=${n} Arch=x86_64 CoresPerSocket=56\n   CPUAlloc=0 CPUEfctv=224 CPUTot=224 CPULoad=0.03\n   AvailableFeatures=h200,ib\n   ActiveFeatures=h200,ib\n   Gres=gpu:h200:8\n   NodeAddr=${n} NodeHostName=${n} Version=23.11.10\n   OS=Linux 5.15.0-125-generic #135-Ubuntu SMP\n   RealMemory=2063000 AllocMem=0 FreeMem=N/A Sockets=2 Boards=1\n   State=${state} ThreadsPerCore=2 TmpDisk=0 Weight=1 Owner=N/A MCS_label=N/A\n   Partitions=gpu\n   BootTime=2026-11-12T09:14:33 SlurmdStartTime=2026-11-12T09:15:02\n   CfgTRES=cpu=224,mem=2063000M,billing=224,gres/gpu=8\n   AllocTRES=\n   CurrentWatts=0 AveWatts=0\n` + (reason ? `   Reason=${reason}\n` : '');
+    return `NodeName=${n} Arch=x86_64 CoresPerSocket=56\n   CPUAlloc=0 CPUEfctv=224 CPUTot=224 CPULoad=0.03\n   AvailableFeatures=h200,ib\n   ActiveFeatures=h200,ib\n   Gres=gpu:h200:8\n   NodeAddr=${n} NodeHostName=${n} Version=23.11.10\n   OS=Linux 5.14.0-427.13.1.el9_4.x86_64\n   RealMemory=2063000 AllocMem=0 FreeMem=N/A Sockets=2 Boards=1\n   State=${state} ThreadsPerCore=2 TmpDisk=0 Weight=1 Owner=N/A MCS_label=N/A\n   Partitions=gpu\n   BootTime=2026-11-12T09:14:33 SlurmdStartTime=2026-11-12T09:15:02\n   CfgTRES=cpu=224,mem=2063000M,billing=224,gres/gpu=8\n   AllocTRES=\n   CurrentWatts=0 AveWatts=0\n` + (reason ? `   Reason=${reason}\n` : '');
   }
 
   // ---------- 通用：GPU XID 類事件的動作選單（94/95 共用，必須看診斷輸出才知道是哪一種） ----------
@@ -105,9 +105,12 @@
     XID79: {
       title: n => `GPU XID 79 — ${n} 有一張 GPU 從 PCIe 匯流排上消失`,
       sev: 'crit', impact: 0.14, needsNode: true, weight: 3,
-      onset(G, inc) { inc.gpu = G.int(0, 7); G.faultNode(inc.node, inc, 'gpu'); },
+      onset(G, inc) { inc.gpu = G.int(0, 7); if (inc.flags.recur === undefined) inc.flags.recur = G.rand() < 0.3; G.faultNode(inc.node, inc, 'gpu'); },
       menu(G, inc) {
         const n = inc.node, gi = inc.gpu, d = G.fmtDmesg(inc.at);
+        const nd = () => G.node(n);
+        const recurred = () => !!inc.flags.recurred;
+        const badOut = () => `Unable to determine the device handle for GPU${pciShort(gi)}.0: Unknown Error`;
         return [
           { id: 'dmesg', cmd: `ssh ${n} dmesg -T | grep -i xid`, kind: 'diag', out: () => `[${d}] NVRM: Xid (PCI:${pciShort(gi)}): 79, pid='<unknown>', name=<unknown>, GPU has fallen off the bus.` },
           // 蒐集證據（可選）：SEL 存在 BMC 上，斷電也不會消失，隨時可以查；斷電前先看過、記下來，之後比較好對照。
@@ -119,21 +122,51 @@
           {
             id: 'cycle', cmd: `ipmitool -I lanplus -H ${n}-bmc -U admin -E chassis power cycle`, kind: 'act', needs: ['drain'], cost: 2, out: () => 'Chassis Power Control: Cycle',
             // 斷電重開後，HGX 要開機一陣子 nvidia-smi 才看得到 8 張卡：至少 2 個 tick（約 10 分鐘）才能驗證
-            onDo: () => { inc.flags.cycled = true; inc.flags.bootReadyAt = G.S.tick + 4; G.rebootNode(n, 4, false); },  // 指令本身花 2 tick，之後再開機 2 tick
+            onDo: () => {
+              inc.flags.cycled = true; inc.flags.bootReadyAt = G.S.tick + 2; G.rebootNode(n, 2, false);  // power cycle 指令本身 2 tick（約 10 分鐘），指令結束時開機也完成
+              // 開機完成時：還沒驗證的節點若被 RESUME 清掉了 DRAIN，要重新 DRAIN，免得變成黑洞
+              G.later(2, () => {
+                const nd = G.node(n);
+                if (G.S.incidents.includes(inc) && !inc.done.has('verify') && !nd.drain && !nd.rma) { nd.drain = true; nd.reason = `XID79 GPU${gi} 尚未驗證`; G.log(`${n} 開機完成，但還沒用 nvidia-smi 驗證 GPU 是否回來：已重新 DRAIN，避免變成黑洞節點`, 'warn'); }
+              });
+            },
             early: { sla: 1.2, score: 200, msg: `沒先 drain 就斷電重開：Slurm 還在把 job 派到 ${n}，重開後這些 job 全掛，節點被標成 DOWN（Node unexpectedly rebooted）。`, effect: () => G.failJobsOn(n, 'node power cycled') },
           },
           { id: 'verify', cmd: `ssh ${n} nvidia-smi`, kind: 'verify', needs: ['cycle'], ready: () => G.S.tick >= inc.flags.bootReadyAt, out: () => smiTable(G, { pl: G.S.power.pl }), outBad: () => `Unable to determine the device handle for GPU${pciShort(gi)}.0: Unknown Error`,
+            // 復發分支：驗證通過（8 張卡回來）之後，一部分情況 GPU 又掉出匯流排 → 保持 DRAIN，走 RMA
+            onDone: () => {
+              if (!inc.flags.recur || inc.flags.recurred) return;
+              inc.flags.recurred = true;
+              const x = nd(); x.fault = inc.id; x.faultKind = 'gpu';
+              if (!x.drain) { x.drain = true; x.reason = `XID79 GPU${gi} 復發`; }
+              G.log(`⚠ ${n} 開機後 GPU${gi} 又從 PCIe 匯流排上消失（XID 79 復發）！power cycle 只是暫時恢復。保持 DRAIN，開 RMA 換卡。`, 'bad');
+            },
             hint: () => inc.flags.cycled ? `節點剛斷電重開，還在開機中（HGX 開機到 nvidia-smi 能列出 8 張卡要一段時間）。等幾分鐘（按「等待」）再查一次，不扣分。` : '這個錯誤就是 XID 79 的症狀（GPU 掉出匯流排），用 nvidia-smi 確認它真的不見是對的。還沒修好，所以現在看到錯誤是正常的，不扣分。' },
           {
             id: 'resume', cmd: `scontrol update NodeName=${n} State=RESUME`, kind: 'act', needs: ['verify'], out: () => NOOUT, onDo: () => G.resumeNode(n),
-            early: { sla: 1, score: 150, partial: true, msg: `GPU 還沒確認回來就 RESUME：Slurm 立刻把 job 派上去，CUDA 初始化失敗，job 直接掛掉。`, effect: () => { G.resumeNode(n, true); } },
+            // 復發後不能放行：RESUME 會把節點放回排程，但 GPU 又壞了
+            blocked: () => recurred() ? { sla: 1, score: 150, partial: true, msg: `這張 GPU 在開機後又掉出匯流排（XID 79 復發），不能 RESUME。節點的 DRAIN 被清掉了，節點又會變成「黑洞節點」。已自動幫你重新 DRAIN；請保持 DRAIN，開 RMA 換卡。`, effect: () => { G.resumeNode(n, true); const x = nd(); if (!x.rma) { x.drain = true; x.reason = `XID79 GPU${gi} 復發`; } } } : null,
+            early: () => {
+              const nd = G.node(n), booting = G.S.tick < nd.rebootUntil;
+              return { sla: 1, score: 150, partial: true,
+                msg: booting
+                  ? `節點的 DRAIN 被清掉了。但節點還在開機，開機完成後 GPU 仍然是壞的，這個節點又會變成「黑洞節點」（Slurm 一直派 job 上去又失敗）。開機完成時會自動幫你重新 DRAIN；等 nvidia-smi 確認 8 張卡都回來，再 RESUME。`
+                  : `節點的 DRAIN 被清掉了。但還沒用 nvidia-smi 驗證 GPU 回來，GPU 仍然是壞的，節點又會變成「黑洞節點」。已自動幫你重新 DRAIN；先驗證，再 RESUME。`,
+                effect: () => { G.resumeNode(n, true); if (!booting && !nd.rma) { nd.drain = true; nd.reason = `XID79 GPU${gi} 尚未驗證`; } } };
+            },
+          },
+          {
+            // 復發分支：開機後又掉卡 → 保持 DRAIN，開 RMA 換卡
+            id: 'rma', cmd: `📦 換上備品 H200 並對 ${n} GPU${gi} 開 vendor RMA`, kind: 'act', needs: [], out: () => G.S.spares.gpu > 0 ? `備品庫存 H200 SXM x${G.S.spares.gpu} → 領出 1 張，現場工程師換卡中（約 15 分鐘）。\nRMA case #NV-${100000 + inc.id * 37} 已建立，附上 nvidia-bug-report.log.gz` : `備品庫存 H200 SXM x0 → 無備品可換。\nRMA case #NV-${100000 + inc.id * 37} 已建立，${n} 維持 DRAIN 等待原廠寄件（約 2 小時）。`,
+            onDo: () => { if (recurred()) G.rmaNode(n); },
+            blocked: () => recurred() ? null : { sla: 0.3, score: 100, partial: true, msg: `這張卡還沒確認是硬體故障。XID 79 多數情況 power cycle 就能暫時恢復，先走 power cycle → 驗證；如果開機後又復發，才需要 RMA。這次沒有換卡，也沒有用掉備品。` },
           },
           { id: 'reset', cmd: `ssh ${n} nvidia-smi -r -i ${gi}`, kind: 'info', out: () => `Unable to determine the device handle for GPU${pciShort(gi)}.0: Unknown Error\n» GPU 已經「掉出匯流排」，驅動連 handle 都拿不到，nvidia-smi -r 不可能成功。這是可以理解的嘗試，只是花了時間（不扣 SLA）。` },
           { id: 'slurmd', cmd: `ssh ${n} systemctl restart slurmd`, kind: 'info', out: () => `（無錯誤）\n» slurmd 沒問題，問題在硬體（PCIe 鏈路），重啟 slurmd 對 XID 79 沒有幫助，只是花了時間（不扣 SLA）。` },
         ];
       },
-      solution: ['dmesg', 'drain', 'cycle', 'verify', 'resume'],
-      explain: 'XID 79 = GPU has fallen off the bus：GPU 從 PCIe 上消失（常見原因：過熱、供電、PCIe/riser 接觸、硬體故障）。驅動已經無法和它溝通，nvidia-smi -r 這類軟體重置無效。建議流程是「先止血、再診斷」：看到 XID 79 這個節點就會變成「黑洞」（Slurm 一直派 job 上去又失敗），所以先 DRAIN，不用等診斷，DRAIN 隨時可以做、不會殺掉正在跑的 job → dmesg 確認是 XID 79 → 透過 BMC 冷開機（power cycle，不只是 reboot）→ nvidia-smi 確認 8 張卡都回來 → RESUME。要記得：power cycle 只是暫時恢復，NVIDIA 對 XID 79 的官方建議是聯絡原廠支援，同一張卡反覆出現就該開 RMA。',
+      solution: inc => inc.flags.recurred ? ['dmesg', 'drain', 'cycle', 'verify', 'rma'] : ['dmesg', 'drain', 'cycle', 'verify', 'resume'],
+      explain: inc => (inc.flags.recurred ? '【這次是復發】開機並驗證通過後，GPU 又從 PCIe 匯流排掉出去了。這代表 power cycle 只是暫時恢復，硬體很可能有問題：保持 DRAIN（不要 RESUME），開 RMA 換卡。\n\n' : '') + 'XID 79 = GPU has fallen off the bus：GPU 從 PCIe 上消失（常見原因：過熱、供電、PCIe/riser 接觸、硬體故障）。驅動已經無法和它溝通，nvidia-smi -r 這類軟體重置無效。建議流程是「先止血、再診斷」：看到 XID 79 這個節點就會變成「黑洞」（Slurm 一直派 job 上去又失敗），所以先 DRAIN，不用等診斷，DRAIN 隨時可以做、不會殺掉正在跑的 job → dmesg 確認是 XID 79 → 透過 BMC 冷開機（power cycle，不只是 reboot）→ 等節點開機完成（power cycle 這個指令本身就會經過約 10 分鐘，結束時已開機完成）再 nvidia-smi 驗證 → 確認 8 張卡都回來才 RESUME。要記得：power cycle 只是暫時恢復，NVIDIA 對 XID 79 的官方建議是聯絡原廠支援。如果開機後又復發，就保持 DRAIN、開 RMA 換卡。',
     },
     // ------------------------------------------------------------------ XID 94
     XID94: {
@@ -168,7 +201,7 @@
           { id: 'sinfo', cmd: 'sinfo -R', kind: 'info', out: () => `REASON               USER      TIMESTAMP           NODELIST\nNot responding       slurm     ${iso} ${n}` + G.otherReasons(n) },
           { id: 'show', cmd: `scontrol show node ${n}`, kind: 'verify', needs: ['restart'], out: () => scontrolNode(G, n, 'DOWN', `Not responding [slurm@${iso}]`), outBad: () => scontrolNode(G, n, 'DOWN+NOT_RESPONDING', `Not responding [slurm@${iso}]`), hint: 'slurmd 還沒重啟，所以節點還是 NOT_RESPONDING，這是正常的，不扣分。重啟後再看，NOT_RESPONDING 會消失（但 ReturnToService=0，狀態仍是 DOWN，要手動 RESUME）。' },
           { id: 'ping', cmd: `ping -c 3 ${n}`, kind: 'info', out: () => `PING ${n} (10.10.1.${parseInt(n.slice(3))}) 56(84) bytes of data.\n64 bytes from ${n} (10.10.1.${parseInt(n.slice(3))}): icmp_seq=1 ttl=64 time=0.112 ms\n64 bytes from ${n} (10.10.1.${parseInt(n.slice(3))}): icmp_seq=2 ttl=64 time=0.098 ms\n64 bytes from ${n} (10.10.1.${parseInt(n.slice(3))}): icmp_seq=3 ttl=64 time=0.101 ms\n\n--- ${n} ping statistics ---\n3 packets transmitted, 3 received, 0% packet loss, time 2031ms\nrtt min/avg/max/mdev = 0.098/0.103/0.112/0.006 ms` },
-          { id: 'status', cmd: `ssh ${n} systemctl status slurmd`, kind: 'diag', out: () => `× slurmd.service - Slurm node daemon\n     Loaded: loaded (/lib/systemd/system/slurmd.service; enabled; vendor preset: enabled)\n     Active: failed (Result: oom-kill) since ${at}; ${Math.max(1, (G.S.tick - inc.at) * 5)}min ago\n    Process: 2211 ExecStart=/usr/sbin/slurmd -D -s $SLURMD_OPTIONS (code=killed, signal=KILL)\n   Main PID: 2211 (code=killed, signal=KILL)\n        CPU: 41.233s\n\n${G.fmtJournal(inc.at)} ${n} systemd[1]: slurmd.service: A process of this unit has been killed by the OOM killer.\n${G.fmtJournal(inc.at)} ${n} systemd[1]: slurmd.service: Failed with result 'oom-kill'.` },
+          { id: 'status', cmd: `ssh ${n} systemctl status slurmd`, kind: 'diag', out: () => `× slurmd.service - Slurm node daemon\n     Loaded: loaded (/usr/lib/systemd/system/slurmd.service; enabled; vendor preset: disabled)\n     Active: failed (Result: oom-kill) since ${at}; ${Math.max(1, (G.S.tick - inc.at) * 5)}min ago\n    Process: 2211 ExecStart=/usr/sbin/slurmd -D -s $SLURMD_OPTIONS (code=killed, signal=KILL)\n   Main PID: 2211 (code=killed, signal=KILL)\n        CPU: 41.233s\n\n${G.fmtJournal(inc.at)} ${n} systemd[1]: slurmd.service: A process of this unit has been killed by the OOM killer.\n${G.fmtJournal(inc.at)} ${n} systemd[1]: slurmd.service: Failed with result 'oom-kill'.` },
           { id: 'restart', cmd: `ssh ${n} systemctl restart slurmd`, kind: 'act', needs: ['status'], out: () => NOOUT, onDo: () => { inc.flags.restarted = true; }, early: { sla: 0.1, score: 30, msg: `沒先看 systemctl status 就重啟 slurmd。重啟本身低風險，已經做完了；但先看日誌才知道它為什麼死（這次是 OOM），不然下次還會再被殺。` } },
           {
             id: 'resume', cmd: `scontrol update NodeName=${n} State=RESUME`, kind: 'act', needs: ['restart', 'show'], out: () => NOOUT,
@@ -296,7 +329,7 @@
           { id: 'detail', cmd: 'ceph health detail', kind: 'diag', out: () => `HEALTH_WARN 1 osds down; Degraded data redundancy: 41237/1236981 objects degraded (3.334%), 97 pgs degraded, 97 pgs undersized\n[WRN] OSD_DOWN: 1 osds down\n    osd.13 (root=default,host=ceph-node3) is down\n[WRN] PG_DEGRADED: Degraded data redundancy: 41237/1236981 objects degraded (3.334%), 97 pgs degraded, 97 pgs undersized\n    pg 2.1a is stuck undersized for ${(G.S.tick - inc.at) * 5 + 2}m, current state active+undersized+degraded, last acting [5,20]\n    pg 2.3f is stuck undersized for ${(G.S.tick - inc.at) * 5 + 2}m, current state active+undersized+degraded, last acting [9,2]\n    ...` },
           { id: 'tree', cmd: 'ceph osd tree', kind: 'info', out: () => G.osdTree(13) },
           { id: 'meta', cmd: 'ceph osd metadata 13 | grep -E "hostname|devices|bluestore_bdev_dev_node"', kind: 'info', out: () => `    "bluestore_bdev_dev_node": "/dev/nvme5n1",\n    "devices": "nvme5n1",\n    "hostname": "ceph-node3",` },
-          { id: 'smart', cmd: 'ssh ceph-node3 smartctl -H /dev/nvme5n1', kind: 'diag', out: () => `smartctl 7.2 2020-12-30 r5155 [x86_64-linux-5.15.0-125-generic] (local build)\nCopyright (C) 2002-20, Bruce Allen, Christian Franke, www.smartmontools.org\n\n=== START OF SMART DATA SECTION ===\n` + (variant === 'disk' ? `SMART overall-health self-assessment test result: FAILED!\n- NVM subsystem reliability has been degraded` : `SMART overall-health self-assessment test result: PASSED`) },
+          { id: 'smart', cmd: 'ssh ceph-node3 smartctl -H /dev/nvme5n1', kind: 'diag', out: () => `smartctl 7.2 2020-12-30 r5155 [x86_64-linux-5.14.0-427.13.1.el9_4.x86_64] (local build)\nCopyright (C) 2002-20, Bruce Allen, Christian Franke, www.smartmontools.org\n\n=== START OF SMART DATA SECTION ===\n` + (variant === 'disk' ? `SMART overall-health self-assessment test result: FAILED!\n- NVM subsystem reliability has been degraded` : `SMART overall-health self-assessment test result: PASSED`) },
           { id: 'journal', cmd: 'ssh ceph-node3 journalctl -u ceph-osd@13 -n 3 --no-pager', kind: 'info', out: () => { const J = `${G.fmtJournal(inc.at)} ceph-node3 `; return variant === 'disk' ? J + `ceph-osd[41822]: bdev(0x55d4c8e2e000 /var/lib/ceph/osd/ceph-13/block) _aio_thread got r=-5 ((5) Input/output error)\n` + J + `ceph-osd[41822]: ./src/blk/kernel/KernelDevice.cc: 604: ceph_abort_msg("Unexpected IO error. This may suggest a hardware issue. Please check your kernel log!")\n` + J + `systemd[1]: ceph-osd@13.service: Main process exited, code=killed, status=6/ABRT` : J + `ceph-osd[41822]: tcmalloc: large alloc 8589934592 bytes == (nil)\n` + J + `kernel: Out of memory: Killed process 41822 (ceph-osd) total-vm:19873312kB\n` + J + `systemd[1]: ceph-osd@13.service: Main process exited, code=killed, status=9/KILL`; } },
           {
             id: 'restart', cmd: 'ssh ceph-node3 systemctl restart ceph-osd@13', kind: variant === 'daemon' ? 'act' : 'bad', needs: ['detail', 'smart'], out: () => NOOUT,

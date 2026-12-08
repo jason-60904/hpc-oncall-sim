@@ -19,12 +19,21 @@ def fresh(page, base, seed):
     page.click('#btn-start'); page.evaluate('HPC.setAutoSpawn(false)')
 
 def run_solution(page, inc_id):
-    # 照標準流程點；驗證類指令（等 job 跑完／重開機／backfill）還沒生效時，就再點一次（每點一次過 5 分鐘）
+    # 照標準流程點；驗證類指令（等 job 跑完／重開機／backfill）還沒生效時，就再點一次（每點一次過 5 分鐘）。
+    # 標準流程可能中途改變（例如 XID79 復發後改走 RMA），所以每做完一步就重新讀取還沒完成的步驟。
     page.click(f'.incident[data-inc="{inc_id}"]')
-    for aid in page.evaluate(f'HPC.solution({inc_id})'):
+    is_open = f'(() => {{ const i = HPC.state.incidents.find(x => x.id == {inc_id}); return !!i && !HPC.state.over }})()'
+    remaining = f'(() => {{ const i = HPC.state.incidents.find(x => x.id == {inc_id}); return i ? HPC.solution({inc_id}).filter(a => !i.done.has(a)) : [] }})()'
+    guard = 0
+    while page.evaluate(is_open) and guard < 60:
+        guard += 1
+        todo = page.evaluate(remaining)
+        if not todo: break
+        aid = todo[0]
         for _ in range(120):
             if not page.evaluate(f'(() => {{ const i = HPC.state.incidents.find(x => x.id == {inc_id}); return !!i && !i.done.has("{aid}") && !HPC.state.over }})()'): break
             page.click(f'#actions .action[data-id="{aid}"]')
+            if page.evaluate(remaining)[:1] != [aid]: break  # 流程改變了，重新讀取
 
 def act(page, aid):
     page.click(f'#actions .action[data-id="{aid}"]')
@@ -92,7 +101,7 @@ def run(base, tag):
         page.click('#actions .action[data-id="restart"]'); page.click('#actions .action[data-id="verify"]')
         check('補救後事件解決', page.locator(f'.incident[data-inc="{inc}"]').count() == 0 and 'HEALTH_OK' in page.inner_text('#storage'))
         # 順序錯誤：XID79 沒 drain 就 power cycle
-        inc = page.evaluate("HPC.spawn('XID79')")
+        inc = page.evaluate("HPC.spawn('XID79', undefined, {recur: false})")
         page.click(f'.incident[data-inc="{inc}"]'); page.click('#actions .action[data-id="dmesg"]')
         p0 = st(page, 'penalties'); page.click('#actions .action[data-id="cycle"]')
         check('沒 drain 就重開 → 懲罰', st(page, 'penalties') == p0 + 1 and 'drain' in page.inner_text('#feedback'))
@@ -120,29 +129,55 @@ def run(base, tag):
 
         # 5b. 審題修正（2026-12-08）：止血動作一律生效、同因只扣一次、事件優先度與各題流程
         fresh(page, base, 5)
-        # P0-1/P0-2：dmesg 之前就 drain → 立刻生效、不扣分
-        inc = page.evaluate("HPC.spawn('XID79', 'gpu06')"); page.click(f'.incident[data-inc="{inc}"]')
+        # P0-1/P0-2：dmesg 之前就 drain → 立刻生效、不扣分（recur: false 固定不復發）
+        inc = page.evaluate("HPC.spawn('XID79', 'gpu06', {recur: false})"); page.click(f'.incident[data-inc="{inc}"]')
         act(page, 'drain')
         check('XID79 在 dmesg 之前就 drain：節點真的 DRAIN、零扣分', node_of(page, 'gpu06', 'n.drain') and st(page, 'penalties') == 0 and 'DRAIN' in page.inner_text('.node[data-node="gpu06"]'))
         for a in ['dmesg', 'cycle']: act(page, a)
+        check('power cycle 指令結束時開機已完成（從按下 cycle 起約 10 分鐘＝2 tick）', node_of(page, 'gpu06', 'HPC.state.tick >= n.rebootUntil'))
         act(page, 'verify')
-        check('power cycle 後馬上 nvidia-smi：節點還在開機，驗證不算數、不扣分', not inc_of(page, inc, 'i.done.has("verify")') and st(page, 'penalties') == 0 and 'notyet' in page.get_attribute('#actions .action[data-id="verify"]', 'class'))
-        page.click('#btn-wait'); act(page, 'verify')
-        check('等過開機時間後再驗證：通過', inc_of(page, inc, 'i.done.has("verify")'))
+        check('power cycle 後 nvidia-smi 驗證通過、不扣分', inc_of(page, inc, 'i.done.has("verify")') and st(page, 'penalties') == 0)
         act(page, 'resume')
         check('先 drain 之後照標準流程：事件解決、零扣分', page.locator(f'.incident[data-inc="{inc}"]').count() == 0 and st(page, 'penalties') == 0, st(page, 'penalties'))
+        fresh(page, base, 5)
+        # 開機中 RESUME：開機完成後未驗證的節點要維持 DRAIN（不變黑洞）
+        inc = page.evaluate("HPC.spawn('XID79', 'gpu10', {recur: false})"); page.click(f'.incident[data-inc="{inc}"]')
+        for a in ['drain', 'cycle', 'resume']: act(page, a)
+        for _ in range(3): page.click('#btn-wait')
+        check('開機中／驗證前 RESUME：節點仍是 DRAIN、沒有黑洞', node_of(page, 'gpu10', 'n.drain') and node_of(page, 'gpu10', '(n.blackhole || 0)') == 0 and 'DRAIN' in page.inner_text('.node[data-node="gpu10"]'))
+        check('RESUME 回饋說明 DRAIN 被清掉、會變成黑洞', 'DRAIN 被清掉' in page.inner_text('#feedback') and '黑洞' in page.inner_text('#feedback'))
+        run_solution(page, inc)
+        # 半 tick 時鐘：不顯示像秒數的 :30
+        inc = page.evaluate("HPC.spawn('XID79', 'gpu10', {recur: false})"); page.click(f'.incident[data-inc="{inc}"]')
+        if not st(page, 'half'): act(page, 'dmesg')  # 診斷指令 2.5 分鐘 → 停在半 tick
+        check('時鐘不顯示 :30（不會被看成秒）', page.inner_text('#clock').count(':') == 1 and (not st(page, 'half') or page.inner_text('#elapsed').endswith('+2.5 分')), page.inner_text('#clock') + ' / ' + page.inner_text('#elapsed'))
+        run_solution(page, inc)
+        # XID79 復發 → RMA
+        inc = page.evaluate("HPC.spawn('XID79', 'gpu11', {recur: true})"); page.click(f'.incident[data-inc="{inc}"]')
+        for a in ['drain', 'dmesg', 'cycle', 'verify']: act(page, a)
+        check('XID79 復發：驗證通過後記錄復發，事件仍開著、節點維持 DRAIN', inc_of(page, inc, 'i.flags.recurred') and inc in open_incident_ids(page) and node_of(page, 'gpu11', 'n.drain') and '復發' in page.inner_text('#log'))
+        p0 = st(page, 'penalties'); act(page, 'resume')
+        check('XID79 復發後 RESUME：扣分、事件不結案、節點維持 DRAIN', st(page, 'penalties') == p0 + 1 and inc in open_incident_ids(page) and node_of(page, 'gpu11', 'n.drain'))
+        act(page, 'rma')
+        check('XID79 復發後開 RMA：事件結案', inc not in open_incident_ids(page) and '已解決' in page.inner_text('#feedback'))
+        inc = page.evaluate("HPC.spawn('XID79', 'gpu12', {recur: false})"); page.click(f'.incident[data-inc="{inc}"]')
+        sp0 = st(page, 'spares.gpu'); act(page, 'rma')
+        check('XID79 沒復發就開 RMA：扣分、不用掉備品', st(page, 'penalties') == p0 + 2 and st(page, 'spares.gpu') == sp0)
+        run_solution(page, inc)
         # P0-3：連鎖扣分與重複點擊
-        inc = page.evaluate("HPC.spawn('XID79', 'gpu07')"); page.click(f'.incident[data-inc="{inc}"]')
-        act(page, 'cycle'); p1 = st(page, 'penalties'); act(page, 'drain'); act(page, 'dmesg'); act(page, 'verify'); act(page, 'verify'); act(page, 'resume')
-        check('一個錯誤（沒 drain 就重開）只扣一次，不連鎖；之後補做的步驟都算數、事件結案', p1 == 1 and st(page, 'penalties') == 1 and inc not in open_incident_ids(page), st(page, 'penalties'))
+        inc = page.evaluate("HPC.spawn('XID79', 'gpu07', {recur: false})"); page.click(f'.incident[data-inc="{inc}"]')
+        pb = st(page, 'penalties')
+        act(page, 'cycle'); p1 = st(page, 'penalties') - pb; act(page, 'drain'); act(page, 'dmesg'); act(page, 'verify'); act(page, 'verify'); act(page, 'resume')
+        check('一個錯誤（沒 drain 就重開）只扣一次，不連鎖；之後補做的步驟都算數、事件結案', p1 == 1 and st(page, 'penalties') - pb == 1 and inc not in open_incident_ids(page), st(page, 'penalties') - pb)
         act_n = lambda aid, n: [act(page, aid) for _ in range(n)]
-        inc = page.evaluate("HPC.spawn('XID79', 'gpu08')"); page.click(f'.incident[data-inc="{inc}"]')
+        inc = page.evaluate("HPC.spawn('XID79', 'gpu08', {recur: false})"); page.click(f'.incident[data-inc="{inc}"]')
         p0 = st(page, 'penalties'); s0 = st(page, 'sla'); act_n('reset', 3); act_n('slurmd', 2)
         check('XID79 的 nvidia-smi -r／restart slurmd 是參考指令：重複點也不扣分', st(page, 'penalties') == p0, st(page, 'penalties') - p0)
         act(page, 'drain'); p1 = st(page, 'penalties'); act_n('resume', 3)
         check('重複點同一個會扣分的指令（沒驗證就 RESUME）只扣一次', st(page, 'penalties') == p1 + 1 and 'bad' in page.get_attribute('#actions .action[data-id="resume"]', 'class'), st(page, 'penalties') - p1)
         run_solution(page, inc)
         # P0-1：太早 RESUME 不算完成、要重做
+        fresh(page, base, 5)
         inc = page.evaluate("HPC.spawn('IB', 'gpu09')"); page.click(f'.incident[data-inc="{inc}"]')
         for a in ['drain', 'resume']: act(page, a)
         check('IB 沒驗證就 RESUME：已執行但不記完成（要驗證後重做）', not inc_of(page, inc, 'i.done.has("resume")') and st(page, 'penalties') >= 1)
@@ -290,7 +325,11 @@ def run(base, tag):
                 ids = open_incident_ids(page)
                 if ids:  # 用 DOM click（遊戲中途結束時，遮罩會擋住 Playwright 的真實點擊）
                     page.evaluate(f'document.querySelector(\'.incident[data-inc="{ids[0]}"]\').click()')
-                    for aid in page.evaluate(f'HPC.solution({ids[0]})'):
+                    for _g in range(30):  # 每做完一步重新讀取標準流程（XID79 復發後會改走 RMA）
+                        todo = page.evaluate(f'(() => {{ const i = HPC.state.incidents.find(x => x.id == {ids[0]}); return i && !HPC.state.over ? HPC.solution({ids[0]}).filter(a => !i.done.has(a)) : [] }})()')
+                        if not todo: break
+                        aid = todo[0]
+                        page.evaluate(f'(() => {{ for (let k = 0; k < 120; k++) {{ const i = HPC.state.incidents.find(x => x.id == {ids[0]}); if (!i || i.done.has("{aid}") || HPC.state.over) break; const b = document.querySelector(\'#actions .action[data-id="{aid}"]\'); if (!b) break; b.click() }} }})()')
                         page.evaluate(f'(() => {{ for (let k = 0; k < 120; k++) {{ const i = HPC.state.incidents.find(x => x.id == {ids[0]}); if (!i || i.done.has("{aid}") || HPC.state.over) break; const b = document.querySelector(\'#actions .action[data-id="{aid}"]\'); if (!b) break; b.click() }} }})()')
                 else:
                     page.evaluate('document.querySelector("#btn-wait6").click()')
