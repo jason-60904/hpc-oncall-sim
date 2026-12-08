@@ -126,7 +126,7 @@
   function newState() {
     timers = []; selected = null;
     S = {
-      tick: 0, level: 1, score: 0, sla: 100, over: false, reason: '', started: true,
+      tick: 0, half: 0, level: 1, score: 0, sla: 100, over: false, reason: '', started: true,
       nodes: Array.from({ length: NODE_COUNT }, (_, i) => ({ name: 'gpu' + p2(i + 1), drain: false, down: false, rebootUntil: 0, fault: null, faultKind: null, jobId: null, reason: '', rma: false })),
       jobs: { running: [], pending: [], nextId: 48201, done: 0, failed: 0, cancelled: 0 },
       power: { cap: BASE_CAP, pl: 700, capUntil: 0 },
@@ -181,10 +181,16 @@
   }
 
   // ---------- 時間推進 ----------
-  function advance(ticks) {
-    for (let k = 0; k < ticks && !S.over; k++) step();
+  // 唯讀指令（診斷／參考／驗證）只花半個 tick（約 2.5 分鐘）；時間以「半 tick」為單位累計，累積滿 1 tick 才跑一次模擬。
+  // S.tick 維持整數（所有以 tick 計的期限、比較都不用改），S.half 是還沒湊滿一個 tick 的半 tick 數（0 或 1）。
+  const HALF_TICK_KINDS = ['diag', 'info', 'verify'];
+  function advanceHalves(h) {
+    S.half += h;
+    while (S.half >= 2 && !S.over) { S.half -= 2; step(); }
     render();
   }
+  function advance(ticks) { advanceHalves(Math.round(ticks * 2)); }
+  const actionHalves = a => a.cost ? a.cost * 2 : (HALF_TICK_KINDS.includes(a.kind) ? 1 : 2);
   function step() {
     S.tick++;
     const lv = 1 + Math.floor(S.tick / LEVEL_TICKS);
@@ -352,7 +358,7 @@
     if (note) S.feedback = { kind: note.kind, title: note.title || (note.kind === 'bad' ? '❌ 錯誤操作' : note.kind === 'warn' ? '⚠ 可以更好' : '💡 提示'), msg: note.msg, delta: { sla: S.sla - sla0, score: S.score - score0 } };
     const waived = d.waived ? d.waived(G, inc) : [];
     if (S.incidents.includes(inc) && (inc.altResolved || sol.every(id => inc.done.has(id) || waived.includes(id)))) resolveIncident(inc, inc.altResolved ? 'alt' : 'ok');
-    advance(a.cost || 1);
+    advanceHalves(actionHalves(a));
   }
   function resolveIncident(inc, how) {
     const d = DEFS[inc.type];
@@ -380,8 +386,8 @@
   function render() {
     if (!S) return;
     const t = G.date(S.tick);
-    $('#clock').textContent = `${p2(t.getUTCHours())}:${p2(t.getUTCMinutes())}`;
-    $('#elapsed').textContent = `${Math.floor(S.tick * TICK_MIN / 60)}h${p2(S.tick * TICK_MIN % 60)}m`;
+    $('#clock').textContent = `${p2(t.getUTCHours())}:${p2(t.getUTCMinutes())}${S.half ? ':30' : ''}`;
+    const m = S.tick * TICK_MIN + S.half * TICK_MIN / 2; $('#elapsed').textContent = `${Math.floor(m / 60)}h${m % 1 ? Math.floor(m % 60) + '.5' : p2(m % 60)}m`;
     $('#level').textContent = S.level;
     $('#score').textContent = S.score;
     const slaEl = $('#sla'); slaEl.textContent = S.sla.toFixed(2) + '%'; slaEl.className = S.sla < 93 ? 'bad' : S.sla < 97 ? 'warn' : 'good';
@@ -422,7 +428,7 @@
       $('#actions').innerHTML = selected.actions.map(a => {
         const s0 = selected.status[a.id];
         const st = s0 === 'bad' ? 'bad' : s0 === 'warn' ? 'warn' : s0 === 'notyet' ? 'notyet' : selected.done.has(a.id) ? 'done' : selected.tried.has(a.id) ? 'tried' : '';
-        return `<button class="action ${st}" data-id="${a.id}"${st ? ` title="${LABEL[st]}"` : ''}><code>${esc(a.cmd)}</code><small>約 ${(a.cost || 1) * TICK_MIN} 分鐘${st ? ` · ${LABEL[st]}` : ''}</small></button>`;
+        return `<button class="action ${st}" data-id="${a.id}"${st ? ` title="${LABEL[st]}"` : ''}><code>${esc(a.cmd)}</code><small>約 ${actionHalves(a) * TICK_MIN / 2} 分鐘${st ? ` · ${LABEL[st]}` : ''}</small></button>`;
       }).join('');
     } else { $('#act-title').textContent = '可執行的指令'; $('#actions').innerHTML = '<div class="calm">選一個事件來處理。</div>'; }
     if (focusSel && document.activeElement !== document.querySelector(focusSel)) { const el = document.querySelector(focusSel); if (el) el.focus(); }
