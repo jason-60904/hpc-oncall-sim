@@ -35,7 +35,8 @@
   <section class="col ops">
     <div class="panel"><h2>🚨 事件</h2><div id="incidents" class="incidents"></div></div>
     <div class="panel"><h2 id="act-title">可執行的指令</h2><div id="actions" class="actions"></div>
-      <div class="timebar"><button id="btn-wait" class="ghost">⏭ 等待 5 分鐘</button><button id="btn-wait6" class="ghost">⏩ 等待 30 分鐘</button><span class="muted">每執行一個指令也會經過 5 分鐘</span></div>
+      <div class="legend">按下去就是<b>真的執行</b>，不是勾選答案；<b>不是每個指令都要執行，有些是陷阱</b>。✓ 綠色＝完成；✗ 紅色＝已執行但被扣分；⚠ 黃色＝可以更好；… 虛線＝還沒生效（不扣分）。</div>
+      <div class="timebar"><button id="btn-wait" class="ghost">⏭ 等待 5 分鐘</button><button id="btn-wait6" class="ghost">⏩ 等待 30 分鐘</button><span class="muted">處理類指令經過 5 分鐘；唯讀的診斷／驗證指令只經過 2.5 分鐘（按鈕上有標示）</span></div>
     </div>
     <div id="feedback" class="panel" hidden></div>
     <div class="panel term-wrap"><h2>終端機 <small>root@mgmt01</small></h2><pre id="terminal" class="terminal"></pre></div>
@@ -51,8 +52,8 @@
     <p>你是 GPU 叢集的值班工程師：12 台 HGX H200（共 96 張 GPU）、Slurm 排程、Ceph 儲存、CDU 液冷、InfiniBand 網路。</p>
     <ul>
       <li>事件會隨機發生：GPU XID、節點失聯、CDU 泵浦故障、Ceph OSD down、job 卡死、IB 抖動、電力超限。</li>
-      <li>點選事件 → 選擇要執行的<strong>真實指令</strong>。先診斷、再處理、最後驗證。</li>
-      <li>每個指令經過 5 分鐘。事件沒解決就持續扣 SLA；錯誤或破壞性操作會扣分、甚至讓事情更糟。</li>
+      <li>點選事件 → 從清單挑你認為該做的<strong>真實指令</strong>，一個一個執行。<strong>按下去就是真的執行</strong>，而且<strong>不是每個指令都要執行，有些是陷阱</strong>。原則：先止血（DRAIN、降功耗）、再診斷、修復、驗證，最後才放行（RESUME）。</li>
+      <li>處理類指令經過 5 分鐘，唯讀的診斷／驗證指令只經過 2.5 分鐘（按鈕上有標示），所以可以放心多查幾下。事件沒解決就持續扣 SLA；錯誤或破壞性操作會扣分、甚至讓事情更糟。同時有好幾件事時，先處理會損壞設備的（例如 CDU 冷卻）。</li>
       <li>節點跑 job 會產生分數。時間越久難度越高；撐到 08:00 交班有額外獎勵，之後是無盡模式。</li>
       <li><b>Game Over</b>：SLA &lt; 90%、冷卻液 ≥ 45°C 熱關機、或同時 ≥ 6 台節點失效。</li>
     </ul>

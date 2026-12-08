@@ -39,6 +39,12 @@ button{font:inherit;color:inherit;cursor:pointer}
 .action small{color:var(--mut);white-space:nowrap}
 .action.done{border-color:#238636;background:#0f2a18}.action.done::after{content:"✓";color:var(--good)}
 .action.tried{opacity:.7}
+/* 已執行但被扣分／可以更好／尚未生效：與「已完成」明顯不同（文字標籤 + 顏色 + 邊框樣式） */
+.action.bad{border-color:var(--bad);background:#2a1215}.action.bad small{color:#ffa198}
+.action.warn{border-color:var(--warn);background:#2a2110}.action.warn small{color:#e3b341}
+.action.notyet{border-style:dashed;border-color:var(--warn);opacity:.85}.action.notyet small{color:#e3b341}
+.action.done small{color:var(--good)}
+.legend{font-size:11px;color:var(--mut);margin:6px 0 0}
 .timebar{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap;font-size:12px}
 .ghost{background:#21262d;border:1px solid var(--line);border-radius:6px;padding:5px 10px}.ghost:hover{border-color:var(--acc)}
 .primary{background:#238636;border:1px solid #2ea043;border-radius:6px;padding:8px 18px;font-size:15px;color:#fff}
