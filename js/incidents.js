@@ -19,6 +19,8 @@
   const DRIVER = '550.127.08', CUDA = '12.4';
   const busId = i => `00000000:${BUS[i]}:00.0`;
   const pciShort = i => `0000:${BUS[i].toLowerCase()}:00`;
+  // GPU 上游的 PCIe root port（模擬）：同一個 domain，bus 取 GPU bus 往前 2（GPU 的 bus 最小是 0x18，不會變成負數）
+  const rootPortBdf = i => `0000:${(parseInt(BUS[i], 16) - 2).toString(16).padStart(2, '0')}:01.0`;
 
   function smiHeader(G) {
     return `==============NVSMI LOG==============\n\nTimestamp                                 : ${G.fmtCtime(G.now())}\nDriver Version                            : ${DRIVER}\nCUDA Version                              : ${CUDA}\n\nAttached GPUs                             : 8\n`;
@@ -108,9 +110,11 @@
         const n = inc.node, gi = inc.gpu, d = G.fmtDmesg(inc.at);
         return [
           { id: 'dmesg', cmd: `ssh ${n} dmesg -T | grep -i xid`, kind: 'diag', out: () => `[${d}] NVRM: Xid (PCI:${pciShort(gi)}): 79, pid='<unknown>', name=<unknown>, GPU has fallen off the bus.` },
-          // 斷電前保存證據（可選）：斷電後 BMC 的 SEL 與上一次開機的 kernel log 就不好對照了
-          { id: 'sel', cmd: `ipmitool -I lanplus -H ${n}-bmc -U admin -E sel elist`, kind: 'info', out: () => ` 1a1 | ${G.fmtJournal(inc.at)} | Critical Interrupt #0xd1 | Bus Uncorrectable error | Asserted\n 1a2 | ${G.fmtJournal(inc.at)} | Temperature #0x3f | Upper Non-critical going high | Asserted` },
-          { id: 'aer', cmd: `ssh ${n} journalctl -k | grep -iE 'aer|pcie'`, kind: 'info', out: () => `${G.fmtJournal(inc.at)} ${n} kernel: pcieport 0000:ba:00.0: AER: Uncorrected (Fatal) error received: 0000:${pciShort(gi).slice(5)}\n${G.fmtJournal(inc.at)} ${n} kernel: ${pciShort(gi)}.0: PCIe Bus Error: severity=Uncorrected (Fatal), type=Transaction Layer, (Receiver ID)` },
+          // 蒐集證據（可選）：SEL 存在 BMC 上，斷電也不會消失，隨時可以查；斷電前先看過、記下來，之後比較好對照。
+          // 上一次開機的 kernel log（journalctl -k -b -1）則要在重開後才看得到。
+          { id: 'sel', cmd: `ipmitool -I lanplus -H ${n}-bmc -U admin -E sel elist`, kind: 'info', out: () => { const p2 = x => String(x).padStart(2, '0'); const d = G.date(inc.at), dt = `${p2(d.getUTCMonth() + 1)}/${p2(d.getUTCDate())}/${d.getUTCFullYear()}`, tm = `${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}:${p2(d.getUTCSeconds())}`;
+            return `   1a1 | ${dt} | ${tm} | Critical Interrupt #0xd1 | Bus Uncorrectable error | Asserted\n   1a2 | ${dt} | ${tm} | Temperature #0x3f | Upper Non-critical going high | Asserted`; } },
+          { id: 'aer', cmd: `ssh ${n} journalctl -k | grep -iE 'aer|pcie'`, kind: 'info', out: () => `${G.fmtJournal(inc.at)} ${n} kernel: pcieport ${rootPortBdf(gi)}: AER: Uncorrected (Fatal) error received: ${pciShort(gi)}.0\n${G.fmtJournal(inc.at)} ${n} kernel: ${pciShort(gi)}.0: PCIe Bus Error: severity=Uncorrected (Fatal), type=Transaction Layer, (Receiver ID)` },
           { id: 'drain', cmd: `scontrol update NodeName=${n} State=DRAIN Reason="XID79 GPU${gi} off bus"`, kind: 'act', needs: [], out: () => NOOUT, onDo: () => G.drainNode(n, `XID79 GPU${gi} off bus`) },
           {
             id: 'cycle', cmd: `ipmitool -I lanplus -H ${n}-bmc -U admin -E chassis power cycle`, kind: 'act', needs: ['drain'], cost: 2, out: () => 'Chassis Power Control: Cycle',
