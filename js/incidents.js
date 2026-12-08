@@ -251,7 +251,7 @@
             early: { sla: 0.8, score: 150, partial: true, msg: `IB 鏈路還沒恢復就 RESUME，新的 multi-node job 一上去就 NCCL timeout。`, effect: () => G.resumeNode(n, true) },
           },
           { id: 'openibd', cmd: `ssh ${n} systemctl restart openibd`, kind: 'bad', out: () => NOOUT, penalty: { sla: 0.4, score: 100, msg: `Physical state: Polling 表示實體層根本沒建立連線（線材／光模組問題），重啟驅動堆疊不會修好實體鏈路。` } },
-          { id: 'perf', cmd: `ssh ${n} perfquery`, kind: 'info', out: () => `# Port extended counters: Lid ${40 + parseInt(n.slice(3))} port 1 (CapMask: 0x5A00)\nPortSelect:......................1\nCounterSelect:...................0x0000\nPortXmitData:....................918273645120\nPortRcvData:.....................917733102344\nPortXmitPkts:....................2210448871\nPortRcvPkts:.....................2209981112\nPortUnicastXmitPkts:.............2210448871\nPortUnicastRcvPkts:..............2209981112` },
+          { id: 'perf', cmd: `ssh ${n} perfquery`, kind: 'info', out: () => `# Port counters: Lid ${40 + parseInt(n.slice(3))} port 1\nPortSelect:......................1\nCounterSelect:...................0x0000\nSymbolErrorCounter:..............42\nLinkErrorRecoveryCounter:........3\nLinkDownedCounter:...............17\nPortRcvErrors:...................0\nPortXmitDiscards:................0\nPortRcvSwitchRelayErrors:........0` },
         ];
       },
       solution: ['ibstat', 'drain', 'reseat', 'verify', 'resume'],
