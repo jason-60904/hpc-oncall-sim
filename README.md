@@ -40,7 +40,7 @@
 | 節點 Not responding | slurmd 被 OOM killer 殺掉，機器本身活著 | `systemctl status slurmd` → `systemctl restart slurmd` → `scontrol show node`（確認重新註冊）→ RESUME（`ping` 只是參考，不必要） |
 | CDU 泵浦故障 | 溫度持續上升，最危險（約 35 分鐘熱關機，有倒數） | `pdsh ... nvidia-smi -pl 500`（止血，立刻做）→ Redfish 查 Pump → 廠務切備援泵 → `nvidia-smi -pl 700`（若同時 UPS 維護，維持降載到維護結束） |
 | Ceph OSD down（daemon） | SMART PASSED → 只要重啟 | `ceph health detail` → `smartctl -H` → `systemctl restart ceph-osd@13` → `ceph -s` |
-| Ceph OSD down（硬碟壞） | SMART FAILED → 移除換碟 | `ceph health detail` → `smartctl -H` → `ceph osd out` → 等 backfill 完成，`ceph osd safe-to-destroy`（未完成前回 EBUSY）→ `ceph osd destroy 13`（換碟；不要加 `--yes-i-really-mean-it`，它會跳過安全檢查） |
+| Ceph OSD down（硬碟壞） | SMART FAILED → 移除換碟 | `ceph health detail` → `smartctl -H` → `ceph osd out` → 等 backfill 完成，`ceph osd safe-to-destroy`（未完成前回 EBUSY）→ `ceph osd destroy 13`（換碟；不要加 `--yes-i-really-mean-it`，它會跳過安全檢查；較舊版 Ceph 指令列會要求帶這個旗標） |
 | Job hang | GPU 0%、NCCL watchdog timeout | `nvidia-smi --query-gpu=...` → `tail` job log → `scontrol requeue <jobid>`（只是重新排隊，是否從 checkpoint 續跑看使用者腳本；`scancel` 並通知使用者也可接受） |
 | InfiniBand 抖動 | Physical state: Polling = 實體層問題 | DRAIN（止血）→ `ibstat mlx5_3` → 重新插拔光模組 → `ibstat` 確認 Active → RESUME |
 | 電力超限 | UPS 維護，上限降為 110 kW | `pdsh ... nvidia-smi -pl 500`（止血）→ `ipmitool dcmi power reading` 確認 |

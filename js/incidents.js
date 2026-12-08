@@ -81,7 +81,7 @@
         kind: variant === 94 ? 'info' : 'act', needs: [], out: () => NOOUT,
         onDo: () => G.drainNode(n, `XID${variant} GPU${gi} ECC`),
       },
-      { id: 'fieldiag', cmd: `🧪 對 ${n} GPU${gi} 執行 NVIDIA Field Diagnostic（官方 RMA 驗證工具，約 15 分鐘）`, kind: 'diag', cost: 3, out: fieldiagOut },
+      { id: 'fieldiag', cmd: `🧪 對 ${n} GPU${gi} 執行 NVIDIA Field Diagnostic（官方 RMA 驗證工具）`, kind: 'diag', cost: 3, out: fieldiagOut },
       {
         id: 'rma', cmd: `📦 換上備品 H200 並對 ${n} GPU${gi} 開 vendor RMA`, kind: fail ? 'act' : 'bad', needs: ['dmesg', 'remap', 'drain', 'fieldiag'], out: () => G.S.spares.gpu > 0 ? `備品庫存 H200 SXM x${G.S.spares.gpu} → 領出 1 張，現場工程師換卡中（約 15 分鐘）。\nRMA case #NV-${100000 + inc.id * 37} 已建立，附上 nvidia-bug-report.log.gz` : `備品庫存 H200 SXM x0 → 無備品可換。\nRMA case #NV-${100000 + inc.id * 37} 已建立，${n} 維持 DRAIN 等待原廠寄件（約 2 小時）。`,
         onDo: () => G.rmaNode(n),
@@ -92,8 +92,8 @@
         ? { id: 'resume', cmd: `scontrol update NodeName=${n} State=RESUME`, kind: 'bad', out: () => NOOUT, penalty: { sla: 1, score: 200, msg: `Remapping Failure Occurred = Yes：備用 row 已經用完，這張卡不能放回去。新 job 一上去又會噴 XID，要保持 DRAIN，走 Field Diagnostic → RMA。`, effect: () => G.resumeNode(n, true) } }
         : {
           id: 'resume', cmd: `scontrol update NodeName=${n} State=RESUME`, kind: 'act', needs: ['remap2'], out: () => NOOUT, onDo: () => G.resumeNode(n),
-          // RESUME 會把節點放回排程，同時取消還在排隊的 reboot（Slurm：RESUME 會清掉 DRAIN／REBOOT 狀態）
-          early: () => { const queued = !!G.node(n).rebootReq; return { sla: 0.8, score: 150, partial: true, msg: `還沒確認 row remap 生效（Pending: No、Failure: No）就 RESUME：如果 GPU 沒 reset 成功，新 job 一上去又會掛。` + (queued ? ` 而且排隊等重開的 reboot 也被 RESUME 取消了，要重新下 scontrol reboot ASAP。` : ''), effect: () => { if (queued) { inc.done.delete('reboot'); inc.flags.rebootSched = false; } G.resumeNode(n, true); } }; },
+          // 遊戲把「RESUME」簡化成同時取消還在排隊的 reboot（解除 DRAIN 等於讓節點不必等重開）；Slurm 正式取消排隊重開的指令是 scontrol cancel_reboot <node>
+          early: () => { const queued = !!G.node(n).rebootReq; return { sla: 0.8, score: 150, partial: true, msg: `還沒確認 row remap 生效（Pending: No、Failure: No）就 RESUME：如果 GPU 沒 reset 成功，新 job 一上去又會掛。` + (queued ? ` 而且遊戲把這個 RESUME 視為取消了排隊中的重開（Slurm 正式的取消指令是 scontrol cancel_reboot ${n}），之後要重新下 scontrol reboot ASAP。` : ''), effect: () => { if (queued) { inc.done.delete('reboot'); inc.flags.rebootSched = false; } G.resumeNode(n, true); } }; },
         },
     ];
   }
@@ -108,19 +108,24 @@
         const n = inc.node, gi = inc.gpu, d = G.fmtDmesg(inc.at);
         return [
           { id: 'dmesg', cmd: `ssh ${n} dmesg -T | grep -i xid`, kind: 'diag', out: () => `[${d}] NVRM: Xid (PCI:${pciShort(gi)}): 79, pid='<unknown>', name=<unknown>, GPU has fallen off the bus.` },
+          // 斷電前保存證據（可選）：斷電後 BMC 的 SEL 與上一次開機的 kernel log 就不好對照了
+          { id: 'sel', cmd: `ipmitool -I lanplus -H ${n}-bmc -U admin -E sel elist`, kind: 'info', out: () => ` 1a1 | ${G.fmtJournal(inc.at)} | Critical Interrupt #0xd1 | Bus Uncorrectable error | Asserted\n 1a2 | ${G.fmtJournal(inc.at)} | Temperature #0x3f | Upper Non-critical going high | Asserted` },
+          { id: 'aer', cmd: `ssh ${n} journalctl -k | grep -iE 'aer|pcie'`, kind: 'info', out: () => `${G.fmtJournal(inc.at)} ${n} kernel: pcieport 0000:ba:00.0: AER: Uncorrected (Fatal) error received: 0000:${pciShort(gi).slice(5)}\n${G.fmtJournal(inc.at)} ${n} kernel: ${pciShort(gi)}.0: PCIe Bus Error: severity=Uncorrected (Fatal), type=Transaction Layer, (Receiver ID)` },
           { id: 'drain', cmd: `scontrol update NodeName=${n} State=DRAIN Reason="XID79 GPU${gi} off bus"`, kind: 'act', needs: [], out: () => NOOUT, onDo: () => G.drainNode(n, `XID79 GPU${gi} off bus`) },
           {
             id: 'cycle', cmd: `ipmitool -I lanplus -H ${n}-bmc -U admin -E chassis power cycle`, kind: 'act', needs: ['drain'], cost: 2, out: () => 'Chassis Power Control: Cycle',
-            onDo: () => { inc.flags.cycled = true; G.rebootNode(n, 0, false); },
+            // 斷電重開後，HGX 要開機一陣子 nvidia-smi 才看得到 8 張卡：至少 2 個 tick（約 10 分鐘）才能驗證
+            onDo: () => { inc.flags.cycled = true; inc.flags.bootReadyAt = G.S.tick + 4; G.rebootNode(n, 4, false); },  // 指令本身花 2 tick，之後再開機 2 tick
             early: { sla: 1.2, score: 200, msg: `沒先 drain 就斷電重開：Slurm 還在把 job 派到 ${n}，重開後這些 job 全掛，節點被標成 DOWN（Node unexpectedly rebooted）。`, effect: () => G.failJobsOn(n, 'node power cycled') },
           },
-          { id: 'verify', cmd: `ssh ${n} nvidia-smi`, kind: 'verify', needs: ['cycle'], out: () => smiTable(G, { pl: G.S.power.pl }), outBad: () => `Unable to determine the device handle for GPU${pciShort(gi)}.0: Unknown Error`, hint: '這個錯誤就是 XID 79 的症狀（GPU 掉出匯流排），用 nvidia-smi 確認它真的不見是對的。還沒修好，所以現在看到錯誤是正常的，不扣分。' },
+          { id: 'verify', cmd: `ssh ${n} nvidia-smi`, kind: 'verify', needs: ['cycle'], ready: () => G.S.tick >= inc.flags.bootReadyAt, out: () => smiTable(G, { pl: G.S.power.pl }), outBad: () => `Unable to determine the device handle for GPU${pciShort(gi)}.0: Unknown Error`,
+            hint: () => inc.flags.cycled ? `節點剛斷電重開，還在開機中（HGX 開機到 nvidia-smi 能列出 8 張卡要一段時間）。等幾分鐘（按「等待」）再查一次，不扣分。` : '這個錯誤就是 XID 79 的症狀（GPU 掉出匯流排），用 nvidia-smi 確認它真的不見是對的。還沒修好，所以現在看到錯誤是正常的，不扣分。' },
           {
             id: 'resume', cmd: `scontrol update NodeName=${n} State=RESUME`, kind: 'act', needs: ['verify'], out: () => NOOUT, onDo: () => G.resumeNode(n),
             early: { sla: 1, score: 150, partial: true, msg: `GPU 還沒確認回來就 RESUME：Slurm 立刻把 job 派上去，CUDA 初始化失敗，job 直接掛掉。`, effect: () => { G.resumeNode(n, true); } },
           },
-          { id: 'reset', cmd: `ssh ${n} nvidia-smi -r -i ${gi}`, kind: 'bad', out: () => `Unable to determine the device handle for GPU${pciShort(gi)}.0: Unknown Error`, penalty: { sla: 0.3, score: 80, msg: `GPU 已經「掉出匯流排」，驅動連 handle 都拿不到，nvidia-smi -r 不可能成功，只是浪費時間。` } },
-          { id: 'slurmd', cmd: `ssh ${n} systemctl restart slurmd`, kind: 'bad', out: () => NOOUT, penalty: { sla: 0.3, score: 80, msg: `slurmd 沒問題，問題在硬體（PCIe 鏈路）。重啟 slurmd 對 XID 79 毫無幫助。` } },
+          { id: 'reset', cmd: `ssh ${n} nvidia-smi -r -i ${gi}`, kind: 'info', out: () => `Unable to determine the device handle for GPU${pciShort(gi)}.0: Unknown Error\n» GPU 已經「掉出匯流排」，驅動連 handle 都拿不到，nvidia-smi -r 不可能成功。這是可以理解的嘗試，只是花了時間（不扣 SLA）。` },
+          { id: 'slurmd', cmd: `ssh ${n} systemctl restart slurmd`, kind: 'info', out: () => `（無錯誤）\n» slurmd 沒問題，問題在硬體（PCIe 鏈路），重啟 slurmd 對 XID 79 沒有幫助，只是花了時間（不扣 SLA）。` },
         ];
       },
       solution: ['dmesg', 'drain', 'cycle', 'verify', 'resume'],
@@ -146,7 +151,7 @@
       solution: inc => inc.flags.fail ? ['dmesg', 'remap', 'drain', 'fieldiag', 'rma'] : ['dmesg', 'remap', 'reboot', 'remap2', 'resume'],
       explain: inc => inc.flags.fail
         ? 'XID 95 = Uncontained ECC error：錯誤沒能被隔離，整張 GPU 上的所有程式都受影響，NVIDIA 的處置是 reset GPU（重開也沒有錯）。但這次 ROW_REMAPPER 顯示 Remapping Failure Occurred = Yes：HBM 的備用 row 已經用完，reset 也救不回來。NVIDIA 的 RMA 準則是「failure flag 已設起，並且經 Field Diagnostic 驗證」，所以流程是：保持 DRAIN（不要放回去）→ 跑 Field Diagnostic 驗證 → 換備品 GPU 並開 RMA（附 nvidia-bug-report）。沒有備品時節點只能維持 DRAIN 等原廠，所以備品數量是重要資源。'
-        : 'XID 95 = Uncontained ECC error：錯誤沒能被隔離，整張 GPU 上的所有程式都受影響。NVIDIA 的處置是 reset GPU，GPU 重置前 job 無法重新啟動（HGX 整機通常用重開節點來 reset）。是否要換卡要看 ROW_REMAPPER 的 Remapping Failure flag：這次是 No，備用 row 還夠，reset 就會恢復。流程：DRAIN（止血，scontrol reboot ASAP 也會自動 DRAIN）→ dmesg／ROW_REMAPPER 診斷 → scontrol reboot ASAP nextstate=DOWN → 重開後再查 ROW_REMAPPER，確認 Pending: No、Failure: No → RESUME。如果重開後 Failure 變成 Yes，才走 Field Diagnostic → RMA。',
+        : 'XID 95 = Uncontained ECC error：錯誤沒能被隔離，整張 GPU 上的所有程式都受影響。NVIDIA 的處置是 reset GPU，GPU 重置前 job 無法重新啟動（HGX 整機通常用重開節點來 reset）。是否要換卡要看 ROW_REMAPPER 的 Remapping Failure flag：這次是 No，備用 row 還夠，reset 就會恢復。流程：DRAIN（止血，scontrol reboot ASAP 也會自動 DRAIN）→ dmesg／ROW_REMAPPER 診斷 → scontrol reboot ASAP nextstate=DOWN → 重開後再查 ROW_REMAPPER，確認 Pending: No、Failure: No → RESUME。如果一開始 ROW_REMAPPER 就顯示 Failure: Yes，遊戲會是另一個分支：保持 DRAIN → Field Diagnostic → RMA。',
     },
     // ------------------------------------------------------------------ slurmd 掛掉
     SLURMD: {
@@ -219,7 +224,7 @@
           { id: 'nodechk', cmd: `ssh ${j.nodes[0]} dmesg -T | grep -iE "xid|mlx5"`, kind: 'info', out: () => NOOUT },
           { id: 'scancel', cmd: `scancel ${j.id}`, kind: 'alt', out: () => NOOUT, onDo: () => G.cancelJob(j), penalty: { sla: 0, score: 60, msg: `job 清掉了，這是很多站台的正規做法，不算錯。但使用者得自己重送；如果確定他的腳本會從 checkpoint 載入，scontrol requeue 更省事。記得通知使用者。` } },
           { id: 'scanceluser', cmd: `scancel -u ${j.user}`, kind: 'bad', out: () => NOOUT, penalty: { sla: 1.5, score: 300, msg: `scancel -u 會殺掉這個使用者「所有」的 job，包括正常在跑的。只處理有問題的那一個 job。`, effect: () => G.cancelUserJobs(j.user, j) } },
-          { id: 'down', cmd: `scontrol update NodeName=${j.nodes[0]} State=DOWN Reason="hung job"`, kind: 'bad', out: () => NOOUT, penalty: { sla: 1, score: 200, msg: `把節點設 DOWN 會強制殺掉上面的 job，節點本身卻沒壞，還得再 RESUME。問題在 job（NCCL collective 卡住），不是節點。`, effect: () => { G.cancelJob(j); const nd = G.node(j.nodes[0]); nd.down = true; nd.reason = 'hung job'; G.later(3, () => { nd.down = false; nd.reason = ''; G.log(`${nd.name} 已被同事 RESUME`); }); } } },
+          { id: 'down', cmd: `scontrol update NodeName=${j.nodes[0]} State=DOWN Reason="hung job"`, kind: 'bad', out: () => NOOUT, penalty: { sla: 1, score: 200, msg: `把節點設 DOWN 會強制殺掉上面的 job，節點本身卻沒壞，還得再 RESUME。問題在 job（NCCL collective 卡住），不是節點。`, effect: () => { G.cancelJob(j); const nd = G.node(inc.node); nd.down = true; nd.reason = 'hung job'; G.later(3, () => { nd.down = false; nd.reason = ''; G.log(`${nd.name} 已被同事 RESUME`); }); } } },
         ];
       },
       solution: ['util', 'log', 'requeue'],
@@ -246,7 +251,7 @@
             early: { sla: 0.8, score: 150, partial: true, msg: `IB 鏈路還沒恢復就 RESUME，新的 multi-node job 一上去就 NCCL timeout。`, effect: () => G.resumeNode(n, true) },
           },
           { id: 'openibd', cmd: `ssh ${n} systemctl restart openibd`, kind: 'bad', out: () => NOOUT, penalty: { sla: 0.4, score: 100, msg: `Physical state: Polling 表示實體層根本沒建立連線（線材／光模組問題），重啟驅動堆疊不會修好實體鏈路。` } },
-          { id: 'perf', cmd: `ssh ${n} perfquery -x`, kind: 'info', out: () => `# Port extended counters: Lid ${40 + parseInt(n.slice(3))} port 1 (CapMask: 0x5A00)\nPortSelect:......................1\nCounterSelect:...................0x0000\nPortXmitData:....................918273645120\nPortRcvData:.....................917733102344\nPortXmitPkts:....................2210448871\nPortRcvPkts:.....................2209981112\nPortUnicastXmitPkts:.............2210448871\nPortUnicastRcvPkts:..............2209981112` },
+          { id: 'perf', cmd: `ssh ${n} perfquery`, kind: 'info', out: () => `# Port extended counters: Lid ${40 + parseInt(n.slice(3))} port 1 (CapMask: 0x5A00)\nPortSelect:......................1\nCounterSelect:...................0x0000\nPortXmitData:....................918273645120\nPortRcvData:.....................917733102344\nPortXmitPkts:....................2210448871\nPortRcvPkts:.....................2209981112\nPortUnicastXmitPkts:.............2210448871\nPortUnicastRcvPkts:..............2209981112` },
         ];
       },
       solution: ['ibstat', 'drain', 'reseat', 'verify', 'resume'],
@@ -326,7 +331,7 @@
       onResolve(G) { G.S.ceph.down = 0; G.S.ceph.err = false; },
       explain: variant === 'daemon'
         ? 'OSD down 有兩種完全不同的原因：daemon 掛掉，或硬碟壞了。先 ceph health detail 找出是哪顆 OSD、在哪台主機，再用 smartctl 看硬碟健康。這次 SMART PASSED（journal 顯示是 OOM），硬碟沒事 → 直接 systemctl restart ceph-osd@13，再用 ceph -s 確認 HEALTH_OK。不需要對健康的 OSD 做 out（可以還原，但會引發不必要的 backfill）；destroy／purge 更是永久刪除，絕對不要。'
-        : 'OSD down 有兩種完全不同的原因：daemon 掛掉，或硬碟壞了。這次 smartctl 回報 FAILED，硬碟本身在退化，重啟只會讓 OSD flapping。正確流程：ceph health detail／ceph osd metadata 找出是哪顆碟 → ceph osd out 讓資料搬到其他 OSD → 等 backfill 完成，ceph osd safe-to-destroy 通過（沒通過前會回 EBUSY，官方做法是重複執行直到成功）→ ceph osd destroy 13（保留 OSD ID 與 CRUSH 位置，換碟專用）→ 換新碟、重建 OSD。不要加 --yes-i-really-mean-it：它會跳過安全檢查，可能永久遺失資料。（cephadm 環境可用 ceph orch osd rm 13 --replace。）',
+        : 'OSD down 有兩種完全不同的原因：daemon 掛掉，或硬碟壞了。這次 smartctl 回報 FAILED，硬碟本身在退化，重啟只會讓 OSD flapping。正確流程：ceph health detail／ceph osd metadata 找出是哪顆碟 → ceph osd out 讓資料搬到其他 OSD → 等 backfill 完成，ceph osd safe-to-destroy 通過（沒通過前會回 EBUSY，官方做法是重複執行直到成功）→ ceph osd destroy 13（保留 OSD ID 與 CRUSH 位置，換碟專用）→ 換新碟、重建 OSD。最新版 Ceph 的 destroy／purge 會先檢查 safe-to-destroy，不安全會停下來；加 --yes-i-really-mean-it（或 --force）會跳過這個安全檢查，可能永久遺失資料。較舊版本的 Ceph 指令列本身就要求帶這個旗標，看到時要知道它代表「跳過檢查」。（cephadm 環境可用 ceph orch osd rm 13 --replace。）',
     };
   }
 

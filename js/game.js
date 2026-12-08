@@ -115,8 +115,9 @@
     },
     failAllRunning(why) { S.jobs.running.slice().forEach(j => G.failJobsOn(j.nodes[0], why)); },
     pickHealthyJob() { const c = S.jobs.running.filter(j => !j.hung && j.n >= 2); return c.length ? G.pick(c) : null; },
-    requeueJob(j) { G.releaseJob(j); j.hung = false; j.nodes = []; S.jobs.pending.unshift(j); G.log(`Job ${j.id} 已 requeue，放回佇列重新排隊（會不會從 checkpoint 續跑，要看使用者的腳本）`, 'good'); },
-    cancelJob(j) { G.releaseJob(j); S.jobs.cancelled++; G.log(`Job ${j.id} 已取消`); },
+    // job 已經不在 running（被取消／已結束）就什麼都不做，避免把已取消的 job「復活」、清掉 j.nodes 之後讓其他指令當掉
+    requeueJob(j) { if (!S.jobs.running.includes(j)) { G.log(`Job ${j.id} 已經不在執行中，scontrol requeue 沒有作用`); return; } G.releaseJob(j); j.hung = false; j.nodes = []; S.jobs.pending.unshift(j); G.log(`Job ${j.id} 已 requeue，放回佇列重新排隊（會不會從 checkpoint 續跑，要看使用者的腳本）`, 'good'); },
+    cancelJob(j) { if (!S.jobs.running.includes(j)) return; G.releaseJob(j); S.jobs.cancelled++; G.log(`Job ${j.id} 已取消`); },
     cancelUserJobs(user) { S.jobs.running.filter(x => x.user === user).forEach(x => G.cancelJob(x)); S.jobs.pending = S.jobs.pending.filter(x => x.user !== user); },
     resolve(inc, how) { resolveIncident(inc, how); },
   };
