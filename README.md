@@ -6,8 +6,8 @@
 
 ## 怎麼玩
 
-1. 按「開始值班」。時間從 22:00 開始，**處理類指令（會改變系統的動作）經過 5 分鐘；診斷、參考、驗證類指令（遊戲裡的 `diag`／`info`／`verify`，例如 `dmesg`、`nvidia-smi`、`nvidia-smi -r`、`systemctl restart slurmd`）經過 2.5 分鐘**（按鈕上有標示；例外：Field Diagnostic 要 15 分鐘）；按一次「等待」經過 5 分鐘（回合制）。
-2. 右上「事件」區出現告警時，點選事件，下方會列出可以執行的指令（順序已打亂）。
+1. 按「開始值班」。時間從 22:00 開始，**會改變系統的指令（DRAIN、重開、RESUME 等）經過 5 分鐘；只是查看狀態、不改任何東西的唯讀指令（例如 `dmesg`、`nvidia-smi`）經過 2.5 分鐘**（按鈕上有標示；例外：Field Diagnostic 要 15 分鐘）；按一次「等待」經過 5 分鐘（回合制）。
+2. 右上「事件」區出現告警時，點選事件，下方會列出可以執行的指令（順序已打亂；每個按鈕附一句白話說明）。事件卡和指令區會顯示「標準流程 x/y」進度；做對一步，下方會說明為什麼、下一步是哪一類動作；卡住可以按「💡 提示」（-20 分）。第一次玩可以在開始畫面勾「新手模式」：第一個事件固定是 XID 79，指令照順序排列（網址加 `?tutorial=1` 也可以）。
 3. 一般流程：**先止血（DRAIN、降功耗，隨時可做、不用等診斷）→ 診斷（唯讀指令）→ 修復 → 驗證 → 最後才放行（RESUME）**。
    - 指令是**點了就立刻執行**，不是勾選答案；清單裡**有陷阱選項，不是每個都要執行**。按鈕上有標示所需時間。
    - 指令一律真的生效，終端機輸出與實際狀態一致。順序不佳（例如沒 DRAIN 就重開、沒驗證就 RESUME）或做了破壞性操作（例如 destroy／purge 健康的 OSD）會扣 SLA 與分數；**同一個原因只扣一次**，重複點同一個指令不會再扣。
@@ -34,7 +34,7 @@
 
 | 事件 | 重點 | 標準處理流程 |
 |---|---|---|
-| GPU XID 79（GPU 掉出 PCIe） | 軟體重置無效，需要冷開機；等開機完成再驗證。開機後若復發 → 保持 DRAIN、開 RMA | `scontrol update ... State=DRAIN` → `dmesg -T \| grep -i xid` → `ipmitool ... chassis power cycle`（約 10 分鐘，結束時開機完成）→ `nvidia-smi` 驗證 → `scontrol update ... State=RESUME`（復發時改為開 RMA 換卡） |
+| GPU XID 79（GPU 掉出 PCIe） | 軟體重置無效，需要冷開機；等開機完成再驗證。開機後若復發 → 保持 DRAIN、開 RMA | `scontrol update ... State=DRAIN` → `dmesg -T \| grep -i xid` → `ipmitool ... chassis power cycle`（節點 REBOOT 約 10 分鐘，期間按「等待」）→ `nvidia-smi` 驗證 → `scontrol update ... State=RESUME`（復發時改為開 RMA 換卡） |
 | GPU XID 94（contained ECC） | 只有當時那個 job 失敗，節點仍可排程；Row remap pending、未失敗 → 挑時間重開 | `dmesg` → `nvidia-smi -q -d ROW_REMAPPER -i N` → `scontrol reboot ASAP nextstate=DOWN ...`（先 DRAIN、等 job 跑完才重開）→ 重開後再查 ROW_REMAPPER → RESUME |
 | GPU XID 95（uncontained ECC） | 官方處置是 reset GPU。看 Remapping Failure flag 分兩種：No → 重開後驗證再 RESUME；Yes → 保持 DRAIN，Field Diagnostic 驗證後才 RMA | A：`dmesg` → `ROW_REMAPPER` → `scontrol reboot ASAP nextstate=DOWN ...` → 再查 `ROW_REMAPPER` → RESUME；B：`dmesg` → `ROW_REMAPPER` → DRAIN → Field Diagnostic → 換備品並開 RMA |
 | 節點 Not responding | slurmd 被 OOM killer 殺掉，機器本身活著 | `systemctl status slurmd` → `systemctl restart slurmd` → `scontrol show node`（確認重新註冊）→ RESUME（`ping` 只是參考，不必要） |
