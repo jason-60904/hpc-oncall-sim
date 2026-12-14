@@ -36,10 +36,10 @@
   // 精簡版 nvidia-smi 表格
   function smiTable(G, o) {
     const pad = (s, n) => (String(s) + ' '.repeat(n)).slice(0, n);
-    let s = `${G.fmtCtime(G.now())}\n+-----------------------------------------------------------------------------------------+\n| NVIDIA-SMI ${DRIVER}             Driver Version: ${DRIVER}     CUDA Version: ${CUDA}     |\n|-----------------------------------------+------------------------+----------------------+\n| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |\n| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |\n|=========================================+========================+======================|\n`;
+    let s = `${G.fmtCtime(G.now())}\n+-----------------------------------------------------------------------------------------+\n| NVIDIA-SMI ${DRIVER}             Driver Version: ${DRIVER}     CUDA Version: ${CUDA}     |\n|-----------------------------------------+------------------------+----------------------+\n| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |\n| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |\n|                                         |                        |               MIG M. |\n|=========================================+========================+======================|\n`;
     for (let i = 0; i < 8; i++) {
       const t = 30 + ((i * 7) % 5), w = 72 + i * 3;
-      s += `| ${i}  NVIDIA H200                    On  |   ${busId(i)} Off |                    0 |\n| N/A   ${t}C    P0            ${w}W /  ${o.pl || 700}W |       0MiB / 143771MiB |      0%      Default |\n+-----------------------------------------+------------------------+----------------------+\n`;
+      s += `| ${i}  NVIDIA H200                    On  |   ${busId(i)} Off |                    0 |\n| N/A   ${t}C    P0            ${w}W /  ${o.pl || 700}W |       0MiB / 143771MiB |      0%      Default |\n|                                         |                        |             Disabled |\n+-----------------------------------------+------------------------+----------------------+\n`;
     }
     s += `\n+-----------------------------------------------------------------------------------------+\n| Processes:                                                                              |\n|  GPU   GI   CI        PID   Type   Process name                              GPU Memory |\n|=========================================================================================|\n|  No running processes found                                                             |\n+-----------------------------------------------------------------------------------------+`;
     return pad('', 0) + s;
@@ -60,11 +60,13 @@
     const lines = variant === 94
       ? `[${d}] NVRM: Xid (PCI:${pciShort(gi)}): 94, pid=2214871, name=python3, Contained: SM (0x1). RST: No, D-RST: No\n[${d}] NVRM: Xid (PCI:${pciShort(gi)}): 63, pid='<unknown>', name=<unknown>, Row Remapper: New row (0x00000000071c4e20) marked for remapping, reset gpu to activate.`
       : `[${d}] NVRM: Xid (PCI:${pciShort(gi)}): 95, pid=2214871, name=python3, Uncontained: FBHUB. RST: Yes, D-RST: No`;
+    // NVIDIA Xid 目錄：Xid 94／95「Xid 45 will be seen in relation to this error」（受影響的 channel 被移除）
+    const xid45 = `\n[${d}] NVRM: Xid (PCI:${pciShort(gi)}): 45, pid=2214871, name=python3, Ch 00000008`;
     const fieldiagOut = () => fail
       ? `Field Diagnostic（模擬輸出）：${n} GPU${gi}\n  Row-remapping failure flag ... SET\n  Result: FAIL — row-remap failure 經驗證，符合 RMA 條件`
       : `Field Diagnostic（模擬輸出）：${n} GPU${gi}\n  Row-remapping failure flag ... not set\n  Result: PASS — 沒有 row-remap failure，不符合 RMA 條件`;
     return [
-      { id: 'dmesg', cmd: `ssh ${n} dmesg -T | grep -i xid`, kind: 'diag', out: () => lines },
+      { id: 'dmesg', cmd: `ssh ${n} dmesg -T | grep -i xid`, kind: 'diag', out: () => lines + xid45 },
       { id: 'remap', cmd: `ssh ${n} nvidia-smi -q -d ROW_REMAPPER -i ${gi}`, kind: 'diag', out: () => rowRemap(G, gi, remapState()) },
       { id: 'ecc', cmd: `ssh ${n} nvidia-smi -q -d ECC -i ${gi}`, kind: 'info', out: () => eccOut(G, gi, variant === 94 || !fail ? 1 : 8, 0) },
       {
@@ -95,7 +97,7 @@
         : {
           id: 'resume', cmd: `scontrol update NodeName=${n} State=RESUME`, kind: 'act', needs: ['remap2'], out: () => NOOUT, onDo: () => G.resumeNode(n),
           // 遊戲把「RESUME」簡化成同時取消還在排隊的 reboot（解除 DRAIN 等於讓節點不必等重開）；Slurm 正式取消排隊重開的指令是 scontrol cancel_reboot <node>
-          early: () => { const queued = !!G.node(n).rebootReq; return { sla: 0.8, score: 150, partial: true, msg: `還沒確認 row remap 生效（Pending: No、Failure: No）就 RESUME：如果 GPU 沒 reset 成功，新 job 一上去又會掛。` + (queued ? ` 而且遊戲把這個 RESUME 視為取消了排隊中的重開（Slurm 正式的取消指令是 scontrol cancel_reboot ${n}），之後要重新下 scontrol reboot ASAP。` : ''), effect: () => { if (queued) { inc.done.delete('reboot'); inc.flags.rebootSched = false; } G.resumeNode(n, true); } }; },
+          early: () => { const queued = !!G.node(n).rebootReq; return { sla: 0.8, score: 150, partial: true, msg: `還沒確認 row remap 生效（Pending: No、Failure: No）就 RESUME：如果 GPU 沒 reset 成功，新 job 一上去又會掛。` + (G.S.tick < G.node(n).rebootUntil ? ` 節點現在還在重開，開機完成後會維持 DOWN（nextstate=DOWN），等驗證完再 RESUME。` : '') + (queued ? ` 而且遊戲把這個 RESUME 視為取消了排隊中的重開（Slurm 正式的取消指令是 scontrol cancel_reboot ${n}），之後要重新下 scontrol reboot ASAP。` : ''), effect: () => { if (queued) { inc.done.delete('reboot'); inc.flags.rebootSched = false; } G.resumeNode(n, true); } }; },
         },
     ];
   }
@@ -122,20 +124,20 @@
           // 上一次開機的 kernel log（journalctl -k -b -1）則要在重開後才看得到。
           { id: 'sel', cmd: `ipmitool -I lanplus -H ${n}-bmc -U admin -E sel elist`, kind: 'info', out: () => { const p2 = x => String(x).padStart(2, '0'); const d = G.date(inc.at), dt = `${p2(d.getUTCMonth() + 1)}/${p2(d.getUTCDate())}/${d.getUTCFullYear()}`, tm = `${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}:${p2(d.getUTCSeconds())}`;
             return `   1a1 | ${dt} | ${tm} | Critical Interrupt #0xd1 | Bus Uncorrectable error | Asserted\n   1a2 | ${dt} | ${tm} | Temperature #0x3f | Upper Non-critical going high | Asserted`; } },
-          { id: 'aer', cmd: `ssh ${n} journalctl -k | grep -iE 'aer|pcie'`, kind: 'info', out: () => `${G.fmtJournal(inc.at)} ${n} kernel: pcieport ${rootPortBdf(gi)}: AER: Uncorrected (Fatal) error received: ${pciShort(gi)}.0\n${G.fmtJournal(inc.at)} ${n} kernel: ${pciShort(gi)}.0: PCIe Bus Error: severity=Uncorrected (Fatal), type=Transaction Layer, (Receiver ID)` },
+          { id: 'aer', cmd: `ssh ${n} journalctl -k | grep -iE 'aer|pcie'`, kind: 'info', out: () => `${G.fmtJournal(inc.at)} ${n} kernel: pcieport ${rootPortBdf(gi)}: AER: Uncorrected (Fatal) error received: ${pciShort(gi)}.0\n${G.fmtJournal(inc.at)} ${n} kernel: nvidia ${pciShort(gi)}.0: PCIe Bus Error: severity=Uncorrected (Fatal), type=Transaction Layer, (Receiver ID)` },
           { id: 'drain', cmd: `scontrol update NodeName=${n} State=DRAIN Reason="XID79 GPU${gi} off bus"`, kind: 'act', needs: [], out: () => NOOUT, onDo: () => G.drainNode(n, `XID79 GPU${gi} off bus`, inc) },
           {
-            id: 'cycle', cmd: `ipmitool -I lanplus -H ${n}-bmc -U admin -E chassis power cycle`, kind: 'act', needs: ['drain'], cost: 2, out: () => 'Chassis Power Control: Cycle',
-            // 斷電重開後，HGX 要開機一陣子 nvidia-smi 才看得到 8 張卡：至少 2 個 tick（約 10 分鐘）才能驗證
+            id: 'cycle', cmd: `ipmitool -I lanplus -H ${n}-bmc -U admin -E chassis power cycle`, kind: 'act', needs: ['drain'], cost: 1, out: () => 'Chassis Power Control: Cycle',
+            // 斷電重開後，HGX 要開機一陣子 nvidia-smi 才看得到 8 張卡：指令本身 5 分鐘，之後節點還在 REBOOT 約 5 分鐘，要按「等待」再驗證
             onDo: () => {
-              inc.flags.cycled = true; inc.flags.bootReadyAt = G.S.tick + 2; G.rebootNode(n, 2, false);  // power cycle 指令本身 2 tick（約 10 分鐘），指令結束時開機也完成
+              inc.flags.cycled = true; inc.flags.bootReadyAt = G.S.tick + 2; G.rebootNode(n, 2, false);  // 從按下起約 10 分鐘（2 tick）開機完成
               // 開機完成時：還沒驗證的節點若被 RESUME 清掉了 DRAIN，要重新 DRAIN，免得變成黑洞
               G.later(2, () => {
                 const nd = G.node(n);
-                if (G.S.incidents.includes(inc) && !inc.done.has('verify') && !nd.drain && !nd.rma) { nd.drain = true; nd.reason = `XID79 GPU${gi} 尚未驗證`; G.log(`${n} 開機完成，但還沒用 nvidia-smi 驗證 GPU 是否回來：已重新 DRAIN，避免變成黑洞節點`, 'warn'); }
+                if (G.S.incidents.includes(inc) && !inc.done.has('verify') && !nd.drain && !nd.rma) { nd.drain = true; nd.reason = `XID79 GPU${gi} 尚未驗證`; G.log(`${n} 開機完成，但還沒用 nvidia-smi 驗證 GPU 是否回來：已自動 DRAIN，避免變成黑洞節點`, 'warn'); }
               });
             },
-            early: { sla: 1.2, score: 200, msg: `沒先 drain 就斷電重開：Slurm 還在把 job 派到 ${n}，重開後這些 job 全掛，節點被標成 DOWN（Node unexpectedly rebooted）。`, effect: () => G.failJobsOn(n, 'node power cycled') },
+            early: { sla: 1.2, score: 200, msg: `沒先 drain 就斷電重開：Slurm 還在把 job 派到 ${n}，上面的 job 全掛了。（系統在開機完成時，會把還沒驗證的節點自動 DRAIN，避免變成黑洞。）`, effect: () => G.failJobsOn(n, 'node power cycled') },
           },
           { id: 'verify', cmd: `ssh ${n} nvidia-smi`, kind: 'verify', needs: ['cycle'], ready: () => G.S.tick >= inc.flags.bootReadyAt, out: () => recurred() ? badOut() : smiTable(G, { pl: G.S.power.pl }), outBad: badOut,
             // 復發分支：驗證通過（8 張卡回來）之後，一部分情況 GPU 又掉出匯流排 → 保持 DRAIN，走 RMA
@@ -148,14 +150,14 @@
               const msg = `剛剛 nvidia-smi 看起來正常，但幾分鐘後 dmesg 又出現 Xid 79：\n  ${xid79(G.fmtDmesg(inc.flags.recurAt))}\npower cycle 只是暫時恢復，這張卡很可能真的壞了。不能 RESUME，保持 DRAIN，開 RMA 換卡。`;
               return { kind: 'warn', title: '⚠ 驗證後 GPU 又掉了（XID 79 復發）', msg };
             },
-            hint: () => inc.flags.cycled ? `節點剛斷電重開，還在開機中（HGX 開機到 nvidia-smi 能列出 8 張卡要一段時間）。等幾分鐘（按「等待」）再查一次，不扣分。` : '這個錯誤就是 XID 79 的症狀（GPU 掉出匯流排），用 nvidia-smi 確認它真的不見是對的。還沒修好，所以現在看到錯誤是正常的，不扣分。' },
+            hint: () => inc.flags.cycled ? `節點剛斷電重開，還在開機中（HGX 開機到 nvidia-smi 能列出 8 張卡要一段時間）：請按「等待」，開機完成再查一次。不扣分。` : '這個錯誤就是 XID 79 的症狀（GPU 掉出匯流排），用 nvidia-smi 確認它真的不見是對的。還沒修好，所以現在看到錯誤是正常的，不扣分。' },
           {
             id: 'resume', cmd: `scontrol update NodeName=${n} State=RESUME`, kind: 'act', needs: ['verify'], out: () => NOOUT, onDo: () => G.resumeNode(n),
             // 復發後不能放行：RESUME 會把節點放回排程，但 GPU 又壞了
             blocked: () => recurred() ? { sla: 1, score: 150, partial: true, msg: `這張 GPU 在開機後又掉出匯流排（XID 79 復發），不能 RESUME。節點的 DRAIN 被清掉了，節點又會變成「黑洞節點」。已自動幫你重新 DRAIN；請保持 DRAIN，開 RMA 換卡。`, effect: () => { G.resumeNode(n, true); const x = nd(); if (!x.rma) { x.drain = true; x.reason = `XID79 GPU${gi} 復發`; } } } : null,
             early: () => {
               const nd = G.node(n), booting = G.S.tick < nd.rebootUntil;
-              return { sla: 1, score: 150, partial: true,
+              return { sla: 1, score: 150, partial: true,   // 開機中／開機後沒驗證都算「還沒驗證」，同一個原因只扣一次（復發是另一個原因，走 blocked）
                 msg: booting
                   ? `節點的 DRAIN 被清掉了。但節點還在開機，開機完成後 GPU 仍然是壞的，這個節點又會變成「黑洞節點」（Slurm 一直派 job 上去又失敗）。開機完成時會自動幫你重新 DRAIN；等 nvidia-smi 確認 8 張卡都回來，再 RESUME。`
                   : `節點的 DRAIN 被清掉了。但還沒用 nvidia-smi 驗證 GPU 回來，GPU 仍然是壞的，節點又會變成「黑洞節點」。已自動幫你重新 DRAIN；先驗證，再 RESUME。`,
@@ -173,7 +175,7 @@
         ];
       },
       solution: inc => inc.flags.recurred ? ['dmesg', 'drain', 'cycle', 'verify', 'rma'] : ['dmesg', 'drain', 'cycle', 'verify', 'resume'],
-      explain: inc => (inc.flags.recurred ? '【這次是復發】開機並驗證通過後，GPU 又從 PCIe 匯流排掉出去了。這代表 power cycle 只是暫時恢復，硬體很可能有問題：保持 DRAIN（不要 RESUME），開 RMA 換卡。\n\n' : '') + 'XID 79 = GPU has fallen off the bus：GPU 從 PCIe 上消失（常見原因：過熱、供電、PCIe/riser 接觸、硬體故障）。驅動已經無法和它溝通，nvidia-smi -r 這類軟體重置無效。建議流程是「先止血、再診斷」：看到 XID 79 這個節點就會變成「黑洞」（Slurm 一直派 job 上去又失敗），所以先 DRAIN，不用等診斷，DRAIN 隨時可以做、不會殺掉正在跑的 job → dmesg 確認是 XID 79 → 透過 BMC 冷開機（power cycle，不只是 reboot）→ 等節點開機完成（power cycle 這個指令本身就會經過約 10 分鐘，結束時已開機完成）再 nvidia-smi 驗證 → 確認 8 張卡都回來才 RESUME。要記得：power cycle 只是暫時恢復，NVIDIA 對 XID 79 的官方建議是聯絡原廠支援。如果開機後又復發，就保持 DRAIN、開 RMA 換卡。',
+      explain: inc => (inc.flags.recurred ? '【這次是復發】開機並驗證通過後，GPU 又從 PCIe 匯流排掉出去了。這代表 power cycle 只是暫時恢復，硬體很可能有問題：保持 DRAIN（不要 RESUME），開 RMA 換卡。\n\n' : '') + 'XID 79 = GPU has fallen off the bus：GPU 從 PCIe 上消失（常見原因：過熱、供電、PCIe/riser 接觸、硬體故障）。驅動已經無法和它溝通，nvidia-smi -r 這類軟體重置無效。建議流程是「先止血、再診斷」：看到 XID 79 這個節點就會變成「黑洞」（Slurm 一直派 job 上去又失敗），所以先 DRAIN，不用等診斷，DRAIN 隨時可以做、不會殺掉正在跑的 job → dmesg 確認是 XID 79 → 透過 BMC 冷開機（power cycle，不只是 reboot）→ 等節點開機完成（從斷電重開起約 10 分鐘，節點顯示 REBOOT 時按「等待」）再 nvidia-smi 驗證 → 確認 8 張卡都回來才 RESUME。要記得：power cycle 只是暫時恢復，NVIDIA 對 XID 79 的官方建議是聯絡原廠支援。如果開機後又復發，就保持 DRAIN、開 RMA 換卡。',
     },
     // ------------------------------------------------------------------ XID 94
     XID94: {
@@ -289,13 +291,13 @@
             id: 'reseat', cmd: `🔌 派現場工程師重新插拔 ${n} mlx5_3 的 OSFP 光纖模組`, kind: 'act', needs: ['drain'], cost: 2, out: () => `現場回報：${n} 背板 port 4 OSFP 模組重新插拔完成，光纖端面已清潔。`, onDo: () => { inc.flags.reseated = true; },
             early: { sla: 0.6, score: 120, msg: `節點還在接 job 就去拔線：剛派上去的 multi-node job 立刻 NCCL error 掛掉。先 DRAIN 再動實體線路。`, effect: () => G.failJobsOn(n, 'IB link pulled') },
           },
-          { id: 'verify', cmd: `ssh ${n} ibstat mlx5_3 | grep -E "State|Rate"`, kind: 'verify', needs: ['reseat'], out: () => `\t\tState: Active\n\t\tPhysical state: LinkUp\n\t\tRate: 400`, outBad: () => `\t\tState: Down\n\t\tPhysical state: Polling\n\t\tRate: 10` },
+          { id: 'verify', cmd: `ssh ${n} ibstat mlx5_3 | grep -iE "state|rate"`, kind: 'verify', needs: ['reseat'], out: () => `\t\tState: Active\n\t\tPhysical state: LinkUp\n\t\tRate: 400`, outBad: () => `\t\tState: Down\n\t\tPhysical state: Polling\n\t\tRate: 10` },
           {
             id: 'resume', cmd: `scontrol update NodeName=${n} State=RESUME`, kind: 'act', needs: ['verify'], out: () => NOOUT, onDo: () => G.resumeNode(n),
             early: { sla: 0.8, score: 150, partial: true, msg: `IB 鏈路還沒恢復就 RESUME，新的 multi-node job 一上去就 NCCL timeout。`, effect: () => G.resumeNode(n, true) },
           },
           { id: 'openibd', cmd: `ssh ${n} systemctl restart openibd`, kind: 'bad', out: () => NOOUT, penalty: { sla: 0.4, score: 100, msg: `Physical state: Polling 表示實體層根本沒建立連線（線材／光模組問題），重啟驅動堆疊不會修好實體鏈路。` } },
-          { id: 'perf', cmd: `ssh ${n} perfquery`, kind: 'info', out: () => `# Port counters: Lid ${40 + parseInt(n.slice(3))} port 1\nPortSelect:......................1\nCounterSelect:...................0x0000\nSymbolErrorCounter:..............42\nLinkErrorRecoveryCounter:........3\nLinkDownedCounter:...............17\nPortRcvErrors:...................0\nPortXmitDiscards:................0\nPortRcvSwitchRelayErrors:........0` },
+          { id: 'perf', cmd: `ssh ${n} perfquery`, kind: 'info', out: () => `# Port counters: Lid ${40 + parseInt(n.slice(3))} port 1\nPortSelect:......................1\nCounterSelect:...................0x0000\nSymbolErrorCounter:..............42\nLinkErrorRecoveryCounter:........3\nLinkDownedCounter:...............17\nPortRcvErrors:...................0\nPortRcvRemotePhysicalErrors:.....0\nPortRcvSwitchRelayErrors:........0\nPortXmitDiscards:................0` },
         ];
       },
       solution: ['ibstat', 'drain', 'reseat', 'verify', 'resume'],

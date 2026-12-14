@@ -28,7 +28,8 @@
     rand: () => rand(),
     int: (a, b) => a + Math.floor(rand() * (b - a + 1)),
     pick: arr => arr[Math.floor(rand() * arr.length)],
-    date: t => new Date(T0 + (t === undefined ? S.tick : t) * TICK_MIN * 60000 + ((t === undefined ? S.tick : t) * 7919 % 60) * 1000),
+    // 不帶 t＝「現在」：加上還沒湊滿一個 tick 的半格（2.5 分鐘），終端機輸出的時間戳才會跟著唯讀指令走
+    date: t => { const tt = t === undefined ? S.tick : t; return new Date(T0 + tt * TICK_MIN * 60000 + (tt * 7919 % 60) * 1000 + (t === undefined ? S.half * 150000 : 0)); },
     now() { return G.date(); },
     fmtCtime(d) { if (typeof d === 'number') d = G.date(d); return `${DOW[d.getUTCDay()]} ${MON[d.getUTCMonth()]} ${p2(d.getUTCDate())} ${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}:${p2(d.getUTCSeconds())} ${d.getUTCFullYear()}`; },
     fmtDmesg: t => G.fmtCtime(G.date(t)),
@@ -242,10 +243,10 @@
     if (autoSpawn) {
       const maxC = Math.min(4, S.level + 1);
       const p = Math.min(0.35, 0.05 + 0.025 * (S.level - 1));
-      if (S.tick === 3 && !S.incidents.length) {
-        if (S.tutorial) { const i = spawn('XID79', undefined, { recur: false }, true); if (i) G.log('🎓 新手模式：第一個事件固定是 XID 79，指令照順序排列。每做對一步，下方會告訴你為什麼、下一步是哪一類；卡住就按「💡 提示」。', 'good'); }
-        else spawnRandom();
+      if (S.tutorial && !S.tutDone) {   // 新手模式：第 3 個 tick 固定出 XID79（之前不出其他事件）
+        if (S.tick >= 3) { S.tutDone = true; const i = spawn('XID79', undefined, { recur: false }, true); if (i) G.log('🎓 新手模式：第一個事件固定是 XID 79，指令照順序排列。每做對一步，下方會告訴你為什麼、下一步是哪一類；卡住就按「💡 提示」。', 'good'); }
       }
+      else if (S.tick === 3 && !S.incidents.length) spawnRandom();
       else if (S.incidents.length < maxC && rand() < p) spawnRandom();
     }
     checkOver();
@@ -358,7 +359,8 @@
     let out = '', note = null, st = 'ok';
     const sla0 = S.sla, score0 = S.score;
     const once = (key, p, eff) => { if (inc.penalized.has(key)) return false; inc.penalized.add(key); G.penalize(p); eff && eff(); inc.mistakes = (inc.mistakes || 0) + 1; return true; };
-    const REPEAT = { kind: 'warn', title: 'ℹ 同一個原因，不重複扣分', msg: '這個指令剛才已經扣過分了，同一個原因只扣一次。想補救的話，請回頭做還沒完成的前置步驟。' };
+    // 重複點同一個原因：不再扣分，但仍然顯示「為什麼不行」，不只說「已經扣過分」
+    const REPEAT = why => ({ kind: 'warn', title: 'ℹ 同一個原因，不重複扣分', msg: `${why ? why + '\n' : ''}（這個原因剛才已經扣過分，同一個原因只扣一次。想補救的話，請回頭做還沒完成的步驟。）` });
     switch (a.kind) {
       case 'diag': out = a.out(); if (inSol) inc.done.add(a.id); break;
       case 'info': out = a.out(); a.onDo && a.onDo(); break;
@@ -375,22 +377,23 @@
         if (!(eff && eff.partial)) { a.onDo && a.onDo(); inc.done.add(a.id); }
         if (eff) {
           st = 'bad';
-          const fresh = once(a.id, eff, eff.effect);
-          note = fresh ? { kind: 'bad', title: '⚠ 指令已執行，但有後果', msg: `指令已經執行了，但：${eff.msg}${eff.partial ? ' 這一步還不算完成，確認好之後要再執行一次。' : ''}` } : REPEAT;
+          // 扣分 key 帶原因代碼：同一個指令的「不同原因」（例如沒驗證／開機中／復發後 RESUME）各自計算
+          const fresh = once(a.id + ':' + (eff.code || (blocked ? 'blocked' : 'early')), eff, eff.effect);
+          note = fresh ? { kind: 'bad', title: '⚠ 指令已執行，但有後果', msg: `指令已經執行了，但：${eff.msg}${eff.partial ? ' 這一步還不算完成，確認好之後要再執行一次。' : ''}` } : REPEAT(eff.msg);
         }
         break;
       }
       case 'warn':   // 能做、但不必要：照樣執行，小扣分一次
         out = a.out(); a.onDo && a.onDo(); st = 'warn';
-        note = once(a.id, a.penalty) ? { kind: 'warn', msg: `指令已經執行了。${a.penalty.msg}` } : REPEAT;
+        note = once(a.id, a.penalty) ? { kind: 'warn', msg: `指令已經執行了。${a.penalty.msg}` } : REPEAT(a.penalty.msg);
         break;
       case 'bad':
         out = a.out(); st = 'bad';
-        note = once(a.id, a.penalty, a.penalty.effect) ? { kind: 'bad', msg: a.penalty.msg } : REPEAT;
+        note = once(a.id, a.penalty, a.penalty.effect) ? { kind: 'bad', msg: a.penalty.msg } : REPEAT(a.penalty.msg);
         break;
       case 'alt':
         out = a.out(); a.onDo && a.onDo(); inc.altResolved = true; st = 'warn';
-        note = once(a.id, a.penalty) ? { kind: 'warn', msg: a.penalty.msg } : REPEAT;
+        note = once(a.id, a.penalty) ? { kind: 'warn', msg: a.penalty.msg } : REPEAT(a.penalty.msg);
         break;
     }
     // 做對一步（標準流程內、沒被扣分）：給一句理由，並告訴玩家下一步是哪一類動作
