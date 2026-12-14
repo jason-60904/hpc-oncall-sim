@@ -358,8 +358,20 @@
     inc.tried.add(a.id); inc.status[a.id] = st;
     pushTerm(a.cmd, out, note);
     if (note) S.feedback = { kind: note.kind, title: note.title || (note.kind === 'bad' ? '❌ 錯誤操作' : note.kind === 'warn' ? '⚠ 可以更好' : '💡 提示'), msg: note.msg, delta: { sla: S.sla - sla0, score: S.score - score0 } };
-    const waived = d.waived ? d.waived(G, inc) : [];
-    if (S.incidents.includes(inc) && (inc.altResolved || sol.every(id => inc.done.has(id) || waived.includes(id)))) resolveIncident(inc, inc.altResolved ? 'alt' : 'ok');
+    // 結案條件：除了「純診斷」以外的標準步驟都完成就結案。純診斷沒做不會卡關，只在結案時列出漏掉哪些，並小扣分。
+    // 節點已經驗證並 RESUME 之後，就不必再補 DRAIN（沒先 drain 的錯，在下一步的前置條件已經扣過分）。
+    const waived = (d.waived ? d.waived(G, inc) : []).concat(inc.done.has('resume') ? ['drain'] : []);
+    // 「純診斷」＝ kind 為 diag、而且不是任何標準步驟的前置條件（needs）。被 needs 擋住的診斷（例如 RMA 前的 Field Diagnostic）仍然必須補做。
+    const gated = new Set(sol.flatMap(id => (inc.actions.find(x => x.id === id) || {}).needs || []));
+    const pureDiag = id => (inc.actions.find(x => x.id === id) || {}).kind === 'diag' && !gated.has(id);
+    const core = sol.filter(id => !pureDiag(id));
+    if (S.incidents.includes(inc) && (inc.altResolved || core.every(id => inc.done.has(id) || waived.includes(id)))) {
+      const ungated = sol.filter(id => pureDiag(id) && !inc.done.has(id));
+      inc.missedDiag = ungated.map(id => inc.actions.find(x => x.id === id).cmd);
+      // 小扣分（-30 分，不扣 SLA、不算「錯誤操作」次數）
+      if (ungated.length && !inc.altResolved) { S.score -= 30; G.log(`扣 30 分：事件 #${inc.id} 沒有先蒐證就處理（${ungated.map(id => inc.actions.find(x => x.id === id).cmd).join('、')}）。真實值班時，事後別人無法回頭查根因。`, 'warn'); }
+      resolveIncident(inc, inc.altResolved ? 'alt' : 'ok');
+    }
     advanceHalves(actionHalves(a));
   }
   function resolveIncident(inc, how) {
@@ -374,7 +386,8 @@
     let bonus = Math.round((150 + 60 * S.level) * speed * (how === 'alt' ? 0.3 : 1));
     S.score += bonus; S.resolved++;
     const sol = solOf(inc).map(id => inc.actions.find(a => a.id === id).cmd);
-    S.feedback = { kind: 'good', title: `✅ 已解決：${inc.title}`, msg: typeof d.explain === 'function' ? d.explain(inc) : d.explain, sol, delta: { score: bonus }, how };
+    const missed = inc.missedDiag && inc.missedDiag.length ? `\n\n⚠ 你漏掉的診斷步驟：${inc.missedDiag.join('、')}。節點修好了所以照樣結案，但先蒐證才能確認根因、留下紀錄。` : '';
+    S.feedback = { kind: 'good', title: `✅ 已解決：${inc.title}`, msg: (typeof d.explain === 'function' ? d.explain(inc) : d.explain) + missed, sol, delta: { score: bonus }, how };
     G.log(`✅ 事件 #${inc.id} 解決（+${bonus} 分，用時 ${el * TICK_MIN} 分鐘）`, 'good');
   }
 
