@@ -36,7 +36,7 @@
     <div class="panel"><h2>🚨 事件</h2><div id="incidents" class="incidents"></div></div>
     <div class="panel"><h2 id="act-title">可執行的指令</h2><div id="actions" class="actions"></div>
       <div class="legend">按下去就是<b>真的執行</b>，不是勾選答案；<b>不是每個指令都要執行，有些是陷阱</b>。✓ 綠色＝完成；✗ 紅色＝已執行但被扣分；⚠ 黃色＝可以更好；… 虛線＝還沒生效（不扣分）。</div>
-      <div class="timebar"><button id="btn-wait" class="ghost">⏭ 等待 5 分鐘</button><button id="btn-wait6" class="ghost">⏩ 等待 30 分鐘</button><span class="muted">處理類指令經過 5 分鐘；診斷、參考、驗證類指令只經過 2.5 分鐘（按鈕上有標示）</span></div>
+      <div class="timebar"><button id="btn-wait" class="ghost">⏭ 等待 5 分鐘</button><button id="btn-wait6" class="ghost">⏩ 等待 30 分鐘</button><button id="btn-hint" class="ghost">💡 提示（-20 分）</button><span class="muted">處理類指令經過 5 分鐘；診斷、參考、驗證類指令只經過 2.5 分鐘（按鈕上有標示）</span></div>
     </div>
     <div id="feedback" class="panel" hidden></div>
     <div class="panel term-wrap"><h2>終端機 <small>root@mgmt01</small></h2><pre id="terminal" class="terminal"></pre></div>
@@ -57,6 +57,7 @@
       <li>節點跑 job 會產生分數。時間越久難度越高；撐到 08:00 交班有額外獎勵，之後是無盡模式。</li>
       <li><b>Game Over</b>：SLA &lt; 90%、冷卻液 ≥ 45°C 熱關機、或同時 ≥ 6 台節點失效。</li>
     </ul>
+    <label class="tut"><input type="checkbox" id="opt-tutorial"> 🎓 新手模式：第一個事件固定是 XID 79（GPU 掉卡），指令照順序排列。第一次玩建議勾選。</label>
     <p class="muted" id="start-best"></p>
     <button id="btn-start" class="primary">開始值班</button>
   </div>
@@ -68,6 +69,7 @@
     <p id="go-reason"></p>
     <p id="go-stats"></p>
     <p class="muted" id="go-best"></p>
+    <div id="go-sol" class="go-sol"></div>
     <button id="btn-restart" class="primary">再值一次班</button>
   </div>
 </div>

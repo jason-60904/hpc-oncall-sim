@@ -242,7 +242,10 @@
     if (autoSpawn) {
       const maxC = Math.min(4, S.level + 1);
       const p = Math.min(0.35, 0.05 + 0.025 * (S.level - 1));
-      if (S.tick === 3 && !S.incidents.length) spawnRandom();
+      if (S.tick === 3 && !S.incidents.length) {
+        if (S.tutorial) { const i = spawn('XID79', undefined, { recur: false }, true); if (i) G.log('🎓 新手模式：第一個事件固定是 XID 79，指令照順序排列。每做對一步，下方會告訴你為什麼、下一步是哪一類；卡住就按「💡 提示」。', 'good'); }
+        else spawnRandom();
+      }
       else if (S.incidents.length < maxC && rand() < p) spawnRandom();
     }
     checkOver();
@@ -258,6 +261,7 @@
   }
   function gameOver(reason) {
     S.over = true; S.reason = reason;
+    S.overSol = S.incidents.map(i => ({ title: `#${i.id} ${i.title}`, steps: solSteps(i) }));
     const best = loadBest();
     S.newBest = !best || S.score > best.score;
     if (S.newBest) { try { localStorage.setItem(BEST_KEY, JSON.stringify({ score: S.score, ticks: S.tick, level: S.level, resolved: S.resolved })); } catch (e) { /* 無痕模式／配額滿／被封鎖：存不了最高分也要能顯示結束畫面 */ } }
@@ -290,7 +294,7 @@
     for (const t of types) { r -= DEFS[t].weight; if (r <= 0) return spawn(t); }
     return spawn(types[types.length - 1]);
   }
-  function spawn(type, nodeName, flags) {
+  function spawn(type, nodeName, flags, ordered) {
     const d = DEFS[type]; if (!d) throw new Error('unknown incident ' + type);
     const inc = { id: S.nextInc++, type, at: S.tick, flags: Object.assign({}, flags), done: new Set(), tried: new Set(), penalized: new Set(), status: {}, impact: d.impact, sev: d.sev };
     if (d.needsNode) {
@@ -301,7 +305,9 @@
     if (d.needsJob && !G.pickHealthyJob()) return null;
     d.onset(G, inc);
     inc.title = d.title(inc.node, inc);
-    inc.actions = shuffle(d.menu(G, inc));
+    const menu = d.menu(G, inc);
+    menu.forEach(a => { a.why = (d.why || {})[a.id] || ''; a.desc = (d.desc || {})[a.id] || ''; });
+    inc.actions = ordered ? menu : shuffle(menu);   // 新手模式第一關：照定義順序，不打亂
     S.incidents.push(inc);
     if (!selected || !S.incidents.includes(selected)) selected = inc;
     G.log(`🚨 新事件 #${inc.id}：${inc.title}`, 'warn');
@@ -313,6 +319,32 @@
   const DEFAULT_HINT = '還沒修好，所以現在看到的是故障狀態（這一步不扣分，等前面的步驟做完再來確認）。';
   const solOf = inc => { const s = DEFS[inc.type].solution; return typeof s === 'function' ? s(inc) : s; };
   const prioOf = inc => DEFS[inc.type].prio === undefined ? 3 : DEFS[inc.type].prio;
+  // ---------- 初學者輔助：進度、步驟類別、下一步提示 ----------
+  const actOf = (inc, id) => inc.actions.find(a => a.id === id);
+  const waivedOf = inc => (DEFS[inc.type].waived ? DEFS[inc.type].waived(G, inc) : []).concat(inc.done.has('resume') ? ['drain'] : []);
+  function progressOf(inc) { const sol = solOf(inc), w = waivedOf(inc); return { done: sol.filter(id => inc.done.has(id) || w.includes(id)).length, total: sol.length }; }
+  // 類別只給方向（蒐證／止血／修復／驗證／放行），不給指令
+  function catOf(a) {
+    if (a.id === 'drain' || a.id === 'pl500') return '止血';
+    if (a.id === 'resume' || a.id === 'pl700') return '放行';
+    return a.kind === 'diag' ? '蒐證' : a.kind === 'verify' ? '驗證' : '修復';
+  }
+  function nextStepOf(inc) { const w = waivedOf(inc); const id = solOf(inc).find(x => !inc.done.has(x) && !w.includes(x)); return id ? actOf(inc, id) : null; }
+  function nextText(inc) {
+    const nx = nextStepOf(inc); if (!nx) return '';
+    const wait = nx.kind === 'verify' && nx.ready && !nx.ready() ? '（現在還沒生效：請按「等待」讓時間過去，再查一次）' : '';
+    return `下一步：${catOf(nx)}${wait}`;
+  }
+  const HINT_COST = 20;
+  function showHint(inc) {
+    const nx = nextStepOf(inc); if (!nx) return;
+    inc.hinted = inc.hinted || new Set();
+    const fresh = !inc.hinted.has(nx.id); if (fresh) { inc.hinted.add(nx.id); S.score -= HINT_COST; }
+    const wait = nx.kind === 'verify' && nx.ready && !nx.ready() ? ' 這一步要等前面的動作生效，請按「等待」再查。' : '';
+    S.feedback = { kind: 'hint', title: `💡 提示：下一步是「${catOf(nx)}」`, msg: `${nx.why || nx.desc}${wait}${nx.desc && nx.why ? `\n（找這種指令：${nx.desc}）` : ''}`, delta: fresh ? { score: -HINT_COST } : null };
+    render();
+  }
+  const solSteps = inc => solOf(inc).map(id => { const a = actOf(inc, id); return { cmd: a.cmd, why: a.why || '' }; });
 
   // 指令一律「真的執行」，終端機輸出與狀態一致；順序不佳只是額外扣分。
   //   act：needs 未完成 → 照樣套用 onDo，另外扣分一次並套用 early.effect；early.partial = true 的指令（例如 RESUME）
@@ -361,8 +393,13 @@
         note = once(a.id, a.penalty) ? { kind: 'warn', msg: a.penalty.msg } : REPEAT;
         break;
     }
+    // 做對一步（標準流程內、沒被扣分）：給一句理由，並告訴玩家下一步是哪一類動作
+    if (!note && inSol && st === 'ok' && inc.done.has(a.id)) {
+      const pg = progressOf(inc);
+      note = { kind: 'good', title: `✓ 對！（標準流程 ${pg.done}/${pg.total}）`, msg: `${a.why || '這一步是標準流程的一部分。'}　${nextText(inc)}`, quiet: true };
+    }
     inc.tried.add(a.id); inc.status[a.id] = st;
-    pushTerm(a.cmd, out, note);
+    pushTerm(a.cmd, out, note && !note.quiet ? note : null);
     if (note) S.feedback = { kind: note.kind, title: note.title || (note.kind === 'bad' ? '❌ 錯誤操作' : note.kind === 'warn' ? '⚠ 可以更好' : '💡 提示'), msg: note.msg, delta: { sla: S.sla - sla0, score: S.score - score0 } };
     // 結案條件：除了「純診斷」以外的標準步驟都完成就結案。純診斷沒做不會卡關，只在結案時列出漏掉哪些，並小扣分。
     // 節點已經驗證並 RESUME 之後，就不必再補 DRAIN（沒先 drain 的錯，在下一步的前置條件已經扣過分）。
@@ -396,9 +433,10 @@
     const speed = Math.max(0.5, 1.5 - 0.05 * el);
     let bonus = Math.round((150 + 60 * S.level) * speed * (how === 'alt' ? 0.3 : 1));
     S.score += bonus; S.resolved++;
-    const sol = solOf(inc).map(id => inc.actions.find(a => a.id === id).cmd);
+    const sol = solSteps(inc);
+    const traps = inc.actions.filter(a => a.kind === 'bad' && a.penalty && a.penalty.msg).map(a => ({ cmd: a.cmd, why: a.penalty.msg }));
     const missed = inc.missedDiag && inc.missedDiag.length ? `\n\n⚠ 你漏掉的診斷步驟：${inc.missedDiag.join('、')}。節點修好了所以照樣結案，但先蒐證才能確認根因、留下紀錄。` : '';
-    S.feedback = { kind: 'good', title: `✅ 已解決：${inc.title}`, msg: (typeof d.explain === 'function' ? d.explain(inc) : d.explain) + missed, sol, delta: { score: bonus }, how };
+    S.feedback = { kind: 'good', title: `✅ 已解決：${inc.title}`, msg: (typeof d.explain === 'function' ? d.explain(inc) : d.explain) + missed, sol, traps, delta: { score: bonus }, how };
     G.log(`✅ 事件 #${inc.id} 解決（+${bonus} 分，用時 ${el * TICK_MIN} 分鐘）`, 'good');
   }
 
@@ -446,15 +484,16 @@
     $('#storage').innerHTML = `<div class="kv">Ceph <b class="${ch === 'HEALTH_OK' ? 'good' : ch === 'HEALTH_WARN' ? 'warn' : 'bad'}">${ch}</b> · OSD ${S.ceph.total - S.ceph.down}/${S.ceph.total} up</div><div class="kv">InfiniBand NDR 400G：<b class="${ibBad.length ? 'warn' : 'good'}">${ibBad.length ? ibBad.join(',') + ' 抖動' : '全部 Active'}</b></div><div class="kv">失效節點 ${unavailableNodes()}/${FAIL_NODES_MAX}（達上限即 Game Over）</div>`;
     // 事件（整塊重繪會讓鍵盤焦點掉到 body，先記下焦點在哪顆按鈕，重繪後還原）
     const ae = document.activeElement, focusSel = ae && ae.matches && ae.matches('.incident[data-inc], .action[data-id]') ? (ae.classList.contains('incident') ? `.incident[data-inc="${ae.dataset.inc}"]` : `.action[data-id="${ae.dataset.id}"]`) : null;
-    $('#incidents').innerHTML = S.incidents.length ? S.incidents.slice().sort((x, y) => prioOf(x) - prioOf(y) || x.id - y.id).map(i => `<button class="incident sev-${i.sev}${i === selected ? ' sel' : ''}" data-inc="${i.id}" data-type="${i.type}"><span class="iid">#${i.id}</span> ${esc(i.title)}<small>${(S.tick - i.at) * TICK_MIN} 分鐘前 · 每 5 分鐘 SLA -${(i.impact * (1 + 0.1 * (S.level - 1))).toFixed(2)}%${i.type === 'CDU' && G.coolEta() !== null ? ` · <b class="bad">🔥 最優先：預估 ${G.coolEta() * TICK_MIN} 分鐘後熱關機</b>` : ''}</small></button>`).join('') : '<div class="calm">目前沒有事件。☕ 等待時間推進，或趁機喝口咖啡。</div>';
+    $('#incidents').innerHTML = S.incidents.length ? S.incidents.slice().sort((x, y) => prioOf(x) - prioOf(y) || x.id - y.id).map(i => `<button class="incident sev-${i.sev}${i === selected ? ' sel' : ''}" data-inc="${i.id}" data-type="${i.type}"><span class="iid">#${i.id}</span> ${esc(i.title)}<small>${(S.tick - i.at) * TICK_MIN} 分鐘前 · <b class="prog">標準流程 ${progressOf(i).done}/${progressOf(i).total}</b> · 每 5 分鐘 SLA -${(i.impact * (1 + 0.1 * (S.level - 1))).toFixed(2)}%${i.type === 'CDU' && G.coolEta() !== null ? ` · <b class="bad">🔥 最優先：預估 ${G.coolEta() * TICK_MIN} 分鐘後熱關機</b>` : ''}</small></button>`).join('') : '<div class="calm">目前沒有事件。☕ 等待時間推進，或趁機喝口咖啡。</div>';
     // 動作
     if (selected && S.incidents.includes(selected)) {
-      $('#act-title').textContent = `#${selected.id} 🛠 一次執行一個指令（按下去就立刻執行）`;
+      const pg = progressOf(selected);
+      $('#act-title').textContent = `#${selected.id} 🛠 一次執行一個指令（按下去就立刻執行）· 進度 ${pg.done}/${pg.total}`;
       const LABEL = { done: '✓ 已完成', bad: '✗ 已執行但被扣分', warn: '⚠ 已執行，可以更好', notyet: '… 尚未生效', tried: '已看過' };
       $('#actions').innerHTML = selected.actions.map(a => {
         const s0 = selected.status[a.id];
         const st = s0 === 'bad' ? 'bad' : s0 === 'warn' ? 'warn' : s0 === 'notyet' ? 'notyet' : selected.done.has(a.id) ? 'done' : selected.tried.has(a.id) ? 'tried' : '';
-        return `<button class="action ${st}" data-id="${a.id}"${st ? ` title="${LABEL[st]}"` : ''}><code>${esc(a.cmd)}</code><small>約 ${actionHalves(a) * TICK_MIN / 2} 分鐘${st ? ` · ${LABEL[st]}` : ''}</small></button>`;
+        return `<button class="action ${st}" data-id="${a.id}"${st ? ` title="${LABEL[st]}"` : ''}><span class="ac"><code>${esc(a.cmd)}</code>${a.desc ? `<span class="desc">${esc(a.desc)}</span>` : ''}</span><small>約 ${actionHalves(a) * TICK_MIN / 2} 分鐘${st ? ` · ${LABEL[st]}` : ''}</small></button>`;
       }).join('');
     } else { $('#act-title').textContent = '可執行的指令'; $('#actions').innerHTML = '<div class="calm">選一個事件來處理。</div>'; }
     if (focusSel && document.activeElement !== document.querySelector(focusSel)) { const el = document.querySelector(focusSel); if (el) el.focus(); }
@@ -466,7 +505,7 @@
     if (f) {
       fb.className = 'panel fb-' + f.kind; fb.hidden = false;
       const dl = f.delta ? [f.delta.score ? `分數 ${f.delta.score > 0 ? '+' : ''}${f.delta.score}` : '', f.delta.sla ? `SLA ${f.delta.sla.toFixed(2)}%` : ''].filter(Boolean).join(' · ') : '';
-      fb.innerHTML = `<h3>${esc(f.title)}</h3>${dl ? `<div class="delta">${dl}</div>` : ''}<p>${esc(f.msg)}</p>${f.sol ? `<details${f.how === 'alt' ? ' open' : ''}><summary>標準處理流程</summary><ol>${f.sol.map(s => `<li><code>${esc(s)}</code></li>`).join('')}</ol></details>` : ''}`;
+      fb.innerHTML = `<h3>${esc(f.title)}</h3>${dl ? `<div class="delta">${dl}</div>` : ''}<p>${esc(f.msg)}</p>${f.sol ? `<details open><summary>標準處理流程（每一步為什麼要做）</summary>${stepsHtml(f.sol)}</details>` : ''}${f.traps && f.traps.length ? `<details><summary>這題的陷阱指令（為什麼不能做）</summary>${stepsHtml(f.traps, 'ul')}</details>` : ''}`;
     } else fb.hidden = true;
     // 日誌
     $('#log').innerHTML = S.log.slice(0, 14).map(l => { const d = G.date(l.t); return `<li class="${l.cls}"><span>${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}</span> ${esc(l.msg)}</li>`; }).join('');
@@ -475,15 +514,17 @@
       $('#gameover').hidden = false;
       $('#go-reason').textContent = S.reason;
       $('#go-stats').innerHTML = `撐了 <b>${Math.floor(S.tick * TICK_MIN / 60)} 小時 ${S.tick * TICK_MIN % 60} 分</b>（Lv.${S.level}）· 解決事件 <b>${S.resolved}</b> 起 · 錯誤操作 ${S.penalties} 次<br>${S.shiftDone ? '🌅 已完成夜班交接 · ' : ''}最終分數 <b id="go-score">${S.score}</b>${S.newBest ? ' <span class="newbest">🏆 新紀錄！</span>' : ''}`;
+      $('#go-sol').innerHTML = S.overSol && S.overSol.length ? '<h3>還沒解決的事件，標準流程是：</h3>' + S.overSol.map(o => `<details open><summary>${esc(o.title)}</summary>${stepsHtml(o.steps)}</details>`).join('') : '';
       const b = loadBest(); $('#go-best').textContent = b ? `最高分：${b.score}（撐了 ${Math.floor(b.ticks * TICK_MIN / 60)}h${p2(b.ticks * TICK_MIN % 60)}m、解決 ${b.resolved} 起）` : '';
     } else $('#gameover').hidden = true;
   }
+  function stepsHtml(steps, tag) { tag = tag || 'ol'; return `<${tag} class="steps">${steps.map(s => `<li><code>${esc(s.cmd)}</code>${s.why ? `<span class="why">${esc(s.why)}</span>` : ''}</li>`).join('')}</${tag}>`; }
   function gauge(label, pct, cls) { return `<div class="gauge ${cls}"><i style="width:${pct.toFixed(1)}%"></i><span>${esc(label)}</span></div>`; }
 
   // ---------- 事件繫結 ----------
   function start() {
     if (params.get('seed')) rand = mulberry32(Number(params.get('seed')));
-    newState(); $('#start-overlay').hidden = true; $('#gameover').hidden = true; render();
+    newState(); S.tutorial = !!$('#opt-tutorial').checked; $('#start-overlay').hidden = true; $('#gameover').hidden = true; render();
   }
   document.addEventListener('click', e => {
     const b = e.target.closest('button'); if (!b) return;
@@ -491,11 +532,14 @@
     if (!S || S.over) return;
     if (b.id === 'btn-wait') return advance(1);
     if (b.id === 'btn-wait6') return advance(6);
+    if (b.id === 'btn-hint') { if (selected && S.incidents.includes(selected)) showHint(selected); return; }
     if (b.classList.contains('incident')) { selected = S.incidents.find(i => i.id === Number(b.dataset.inc)); return render(); }
     if (b.classList.contains('action') && selected) { const a = selected.actions.find(x => x.id === b.dataset.id); if (a) runAction(selected, a); }
   });
   document.addEventListener('keydown', e => { if (e.key === ' ' && S && !S.over && $('#start-overlay').hidden && e.target === document.body) { e.preventDefault(); advance(1); } });
   const b0 = loadBest(); if (b0) $('#start-best').textContent = `目前最高分：${b0.score}`;
+  // 新手模式：第一次玩（沒有最高分紀錄）預設勾選；?tutorial=1 強制開啟；帶 ?seed 的測試網址預設不勾
+  $('#opt-tutorial').checked = params.get('tutorial') === '1' || (!b0 && !params.has('seed'));
 
   // ---------- 測試／除錯掛勾（不影響正常遊玩） ----------
   window.HPC = {
