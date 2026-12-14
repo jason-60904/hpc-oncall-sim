@@ -331,7 +331,8 @@
       case 'diag': out = a.out(); if (inSol) inc.done.add(a.id); break;
       case 'info': out = a.out(); a.onDo && a.onDo(); break;
       case 'verify':
-        if (needsMet && (!a.ready || a.ready())) { out = a.out(); inc.done.add(a.id); a.onDone && a.onDone(); }
+        // onDone 可以回傳一則註解（例如驗證後才發現復發），會顯示在終端機與回饋面板
+        if (needsMet && (!a.ready || a.ready())) { out = a.out(); inc.done.add(a.id); note = (a.onDone && a.onDone()) || null; }
         else { out = a.outBad(); st = 'notyet'; note = { kind: 'hint', msg: typeof a.hint === 'function' ? a.hint() : (a.hint || DEFAULT_HINT) }; }
         break;
       case 'act': {

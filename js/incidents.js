@@ -111,8 +111,13 @@
         const nd = () => G.node(n);
         const recurred = () => !!inc.flags.recurred;
         const badOut = () => `Unable to determine the device handle for GPU${pciShort(gi)}.0: Unknown Error`;
+        const xid79 = ts => `[${ts}] NVRM: Xid (PCI:${pciShort(gi)}): 79, pid='<unknown>', name=<unknown>, GPU has fallen off the bus.`;
         return [
-          { id: 'dmesg', cmd: `ssh ${n} dmesg -T | grep -i xid`, kind: 'diag', out: () => `[${d}] NVRM: Xid (PCI:${pciShort(gi)}): 79, pid='<unknown>', name=<unknown>, GPU has fallen off the bus.` },
+          // 冷開機（power cycle）後 kernel ring buffer 清空：dmesg 看不到開機前的紀錄（要用 journalctl -k -b -1）；復發時看得到開機後的新 Xid 79
+          { id: 'dmesg', cmd: `ssh ${n} dmesg -T | grep -i xid`, kind: 'diag', out: () => !inc.flags.cycled ? xid79(d) : recurred() ? xid79(G.fmtDmesg(inc.flags.recurAt)) : NOOUT },
+          { id: 'jprev', cmd: `ssh ${n} journalctl -k -b -1 | grep -i xid`, kind: 'info', out: () => inc.flags.cycled ? `${G.fmtJournal(inc.at)} ${n} kernel: NVRM: Xid (PCI:${pciShort(gi)}): 79, pid='<unknown>', name=<unknown>, GPU has fallen off the bus.` : NOOUT,
+            // 重開後查「上一次開機」的 kernel log，一樣算是確認了 Xid 79（蒐證完成）
+            onDo: () => { if (inc.flags.cycled) inc.done.add('dmesg'); } },
           // 蒐集證據（可選）：SEL 存在 BMC 上，斷電也不會消失，隨時可以查；斷電前先看過、記下來，之後比較好對照。
           // 上一次開機的 kernel log（journalctl -k -b -1）則要在重開後才看得到。
           { id: 'sel', cmd: `ipmitool -I lanplus -H ${n}-bmc -U admin -E sel elist`, kind: 'info', out: () => { const p2 = x => String(x).padStart(2, '0'); const d = G.date(inc.at), dt = `${p2(d.getUTCMonth() + 1)}/${p2(d.getUTCDate())}/${d.getUTCFullYear()}`, tm = `${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}:${p2(d.getUTCSeconds())}`;
@@ -132,14 +137,16 @@
             },
             early: { sla: 1.2, score: 200, msg: `沒先 drain 就斷電重開：Slurm 還在把 job 派到 ${n}，重開後這些 job 全掛，節點被標成 DOWN（Node unexpectedly rebooted）。`, effect: () => G.failJobsOn(n, 'node power cycled') },
           },
-          { id: 'verify', cmd: `ssh ${n} nvidia-smi`, kind: 'verify', needs: ['cycle'], ready: () => G.S.tick >= inc.flags.bootReadyAt, out: () => smiTable(G, { pl: G.S.power.pl }), outBad: () => `Unable to determine the device handle for GPU${pciShort(gi)}.0: Unknown Error`,
+          { id: 'verify', cmd: `ssh ${n} nvidia-smi`, kind: 'verify', needs: ['cycle'], ready: () => G.S.tick >= inc.flags.bootReadyAt, out: () => recurred() ? badOut() : smiTable(G, { pl: G.S.power.pl }), outBad: badOut,
             // 復發分支：驗證通過（8 張卡回來）之後，一部分情況 GPU 又掉出匯流排 → 保持 DRAIN，走 RMA
             onDone: () => {
               if (!inc.flags.recur || inc.flags.recurred) return;
-              inc.flags.recurred = true;
+              inc.flags.recurred = true; inc.flags.recurAt = G.S.tick + 1;   // 新的 Xid 79 出現在驗證後幾分鐘
               const x = nd(); x.fault = inc.id; x.faultKind = 'gpu';
               if (!x.drain) { x.drain = true; x.reason = `XID79 GPU${gi} 復發`; }
               G.log(`⚠ ${n} 開機後 GPU${gi} 又從 PCIe 匯流排上消失（XID 79 復發）！power cycle 只是暫時恢復。保持 DRAIN，開 RMA 換卡。`, 'bad');
+              const msg = `剛剛 nvidia-smi 看起來正常，但幾分鐘後 dmesg 又出現 Xid 79：\n  ${xid79(G.fmtDmesg(inc.flags.recurAt))}\npower cycle 只是暫時恢復，這張卡很可能真的壞了。不能 RESUME，保持 DRAIN，開 RMA 換卡。`;
+              return { kind: 'warn', title: '⚠ 驗證後 GPU 又掉了（XID 79 復發）', msg };
             },
             hint: () => inc.flags.cycled ? `節點剛斷電重開，還在開機中（HGX 開機到 nvidia-smi 能列出 8 張卡要一段時間）。等幾分鐘（按「等待」）再查一次，不扣分。` : '這個錯誤就是 XID 79 的症狀（GPU 掉出匯流排），用 nvidia-smi 確認它真的不見是對的。還沒修好，所以現在看到錯誤是正常的，不扣分。' },
           {
