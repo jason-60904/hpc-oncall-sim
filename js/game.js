@@ -1,7 +1,7 @@
 /* HPC On-Call Sim — 遊戲引擎與介面（純 vanilla JS，無外部相依） */
 (function () {
   'use strict';
-  const DEFS = window.HPC_INCIDENTS;
+  const DEFS = window.HPC_INCIDENTS, GUIDE = window.HPC_GUIDE || {}, CMDS = window.HPC_CMDS || [];
   const NODE_COUNT = 12, TICK_MIN = 5, LEVEL_TICKS = 24;
   const SHIFT_TICKS = 120; // 22:00 → 08:00
   const SLA_MIN = 90, THERMAL_MAX = 45, FAIL_NODES_MAX = 6, BASE_CAP = 130;
@@ -307,7 +307,8 @@
     d.onset(G, inc);
     inc.title = d.title(inc.node, inc);
     const menu = d.menu(G, inc);
-    menu.forEach(a => { a.why = (d.why || {})[a.id] || ''; a.desc = (d.desc || {})[a.id] || ''; });
+    const wm = typeof d.why === 'function' ? d.why(inc) : (d.why || {});
+    menu.forEach(a => { const w = wm[a.id] || {}; a.why = w.why || ''; a.look = w.look || ''; a.desc = (d.desc || {})[a.id] || ''; a.ref = ((GUIDE.ref || {})[type] || {})[a.id] || ''; });
     inc.actions = ordered ? menu : shuffle(menu);   // 新手模式第一關：照定義順序，不打亂
     S.incidents.push(inc);
     if (!selected || !S.incidents.includes(selected)) selected = inc;
@@ -342,10 +343,10 @@
     inc.hinted = inc.hinted || new Set();
     const fresh = !inc.hinted.has(nx.id); if (fresh) { inc.hinted.add(nx.id); S.score -= HINT_COST; }
     const wait = nx.kind === 'verify' && nx.ready && !nx.ready() ? ' 這一步要等前面的動作生效，請按「等待」再查。' : '';
-    S.feedback = { kind: 'hint', title: `💡 提示：下一步是「${catOf(nx)}」`, msg: `${nx.why || nx.desc}${wait}${nx.desc && nx.why ? `\n（找這種指令：${nx.desc}）` : ''}`, delta: fresh ? { score: -HINT_COST } : null };
+    S.feedback = { kind: 'hint', title: `💡 提示：下一步是「${catOf(nx)}」`, msg: `${nx.why || nx.desc}${wait}${nx.desc && nx.why ? `\n（找這種指令：${nx.desc}）` : ''}`, ref: nx.ref, delta: fresh ? { score: -HINT_COST } : null };
     render();
   }
-  const solSteps = inc => solOf(inc).map(id => { const a = actOf(inc, id); return { cmd: a.cmd, why: a.why || '' }; });
+  const solSteps = inc => solOf(inc).map(id => { const a = actOf(inc, id); return { cmd: a.cmd, why: a.why || '', look: a.look || '', ref: a.ref || '' }; });
 
   // 指令一律「真的執行」，終端機輸出與狀態一致；順序不佳只是額外扣分。
   //   act：needs 未完成 → 照樣套用 onDo，另外扣分一次並套用 early.effect；early.partial = true 的指令（例如 RESUME）
@@ -399,11 +400,11 @@
     // 做對一步（標準流程內、沒被扣分）：給一句理由，並告訴玩家下一步是哪一類動作
     if (!note && inSol && st === 'ok' && inc.done.has(a.id)) {
       const pg = progressOf(inc);
-      note = { kind: 'good', title: `✓ 對！（標準流程 ${pg.done}/${pg.total}）`, msg: `${a.why || '這一步是標準流程的一部分。'}　${nextText(inc)}`, quiet: true };
+      note = { kind: 'good', title: `✓ 對！（標準流程 ${pg.done}/${pg.total}）`, msg: `為什麼對：${a.why || '這一步是標準流程的一部分。'}${a.look ? `\n看哪裡：${a.look}` : ''}\n${nextText(inc)}`, ref: a.ref, quiet: true };
     }
     inc.tried.add(a.id); inc.status[a.id] = st;
     pushTerm(a.cmd, out, note && !note.quiet ? note : null);
-    if (note) S.feedback = { kind: note.kind, title: note.title || (note.kind === 'bad' ? '❌ 錯誤操作' : note.kind === 'warn' ? '⚠ 可以更好' : '💡 提示'), msg: note.msg, delta: { sla: S.sla - sla0, score: S.score - score0 } };
+    if (note) S.feedback = { kind: note.kind, title: note.title || (note.kind === 'bad' ? '❌ 錯誤操作' : note.kind === 'warn' ? '⚠ 可以更好' : '💡 提示'), msg: note.msg, ref: note.ref, delta: { sla: S.sla - sla0, score: S.score - score0 } };
     // 結案條件：除了「純診斷」以外的標準步驟都完成就結案。純診斷沒做不會卡關，只在結案時列出漏掉哪些，並小扣分。
     // 節點已經驗證並 RESUME 之後，就不必再補 DRAIN（沒先 drain 的錯，在下一步的前置條件已經扣過分）。
     const waived = (d.waived ? d.waived(G, inc) : []).concat(inc.done.has('resume') ? ['drain'] : []);
@@ -496,7 +497,7 @@
       $('#actions').innerHTML = selected.actions.map(a => {
         const s0 = selected.status[a.id];
         const st = s0 === 'bad' ? 'bad' : s0 === 'warn' ? 'warn' : s0 === 'notyet' ? 'notyet' : selected.done.has(a.id) ? 'done' : selected.tried.has(a.id) ? 'tried' : '';
-        return `<button class="action ${st}" data-id="${a.id}"${st ? ` title="${LABEL[st]}"` : ''}><span class="ac"><code>${esc(a.cmd)}</code>${a.desc ? `<span class="desc">${esc(a.desc)}</span>` : ''}</span><small>約 ${actionHalves(a) * TICK_MIN / 2} 分鐘${st ? ` · ${LABEL[st]}` : ''}</small></button>`;
+        return `<div class="arow"><button class="action ${st}" data-id="${a.id}"${st ? ` title="${LABEL[st]}"` : ''}><span class="ac"><code>${esc(a.cmd)}</code>${a.desc ? `<span class="desc">${esc(a.desc)}</span>` : ''}</span><small>約 ${actionHalves(a) * TICK_MIN / 2} 分鐘${st ? ` · ${LABEL[st]}` : ''}</small></button>${a.ref ? refBtn(a.ref) : ''}</div>`;
       }).join('');
     } else { $('#act-title').textContent = '可執行的指令'; $('#actions').innerHTML = '<div class="calm">選一個事件來處理。</div>'; }
     if (focusSel && document.activeElement !== document.querySelector(focusSel)) { const el = document.querySelector(focusSel); if (el) el.focus(); }
@@ -508,7 +509,7 @@
     if (f) {
       fb.className = 'panel fb-' + f.kind; fb.hidden = false;
       const dl = f.delta ? [f.delta.score ? `分數 ${f.delta.score > 0 ? '+' : ''}${f.delta.score}` : '', f.delta.sla ? `SLA ${f.delta.sla.toFixed(2)}%` : ''].filter(Boolean).join(' · ') : '';
-      fb.innerHTML = `<h3>${esc(f.title)}</h3>${dl ? `<div class="delta">${dl}</div>` : ''}<p>${esc(f.msg)}</p>${f.sol ? `<details open><summary>標準處理流程（每一步為什麼要做）</summary>${stepsHtml(f.sol)}</details>` : ''}${f.traps && f.traps.length ? `<details><summary>這題的陷阱指令（為什麼不能做）</summary>${stepsHtml(f.traps, 'ul')}</details>` : ''}`;
+      fb.innerHTML = `<h3>${esc(f.title)}</h3>${dl ? `<div class="delta">${dl}</div>` : ''}<p>${esc(f.msg)}</p>${f.ref ? `<p>${refLink(f.ref)}</p>` : ''}${f.sol ? `<details open><summary>標準處理流程（每一步為什麼要做）</summary>${stepsHtml(f.sol)}</details>` : ''}${f.traps && f.traps.length ? `<details><summary>這題的陷阱指令（為什麼不能做）</summary>${stepsHtml(f.traps, 'ul')}</details>` : ''}`;
     } else fb.hidden = true;
     // 日誌
     $('#log').innerHTML = S.log.slice(0, 14).map(l => { const d = G.date(l.t); return `<li class="${l.cls}"><span>${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}</span> ${esc(l.msg)}</li>`; }).join('');
@@ -521,7 +522,38 @@
       const b = loadBest(); $('#go-best').textContent = b ? `最高分：${b.score}（撐了 ${Math.floor(b.ticks * TICK_MIN / 60)}h${p2(b.ticks * TICK_MIN % 60)}m、解決 ${b.resolved} 起）` : '';
     } else $('#gameover').hidden = true;
   }
-  function stepsHtml(steps, tag) { tag = tag || 'ol'; return `<${tag} class="steps">${steps.map(s => `<li><code>${esc(s.cmd)}</code>${s.why ? `<span class="why">${esc(s.why)}</span>` : ''}</li>`).join('')}</${tag}>`; }
+  // ---------- 指令說明（modal） ----------
+  const CATS = ['蒐證', '止血', '修復', '驗證', '放行', '陷阱／替代'];
+  const TYPE_NAME = { XID79: 'Xid 79（GPU 掉卡）', XID94: 'Xid 94（contained ECC）', XID95: 'Xid 95（uncontained ECC）', SLURMD: '節點 Not responding', CDU: 'CDU 冷卻故障', CEPH_DAEMON: 'Ceph OSD down（daemon）', CEPH_DISK: 'Ceph OSD down（壞碟）', HUNG: 'Job 卡死', IB: 'IB 鏈路抖動', POWER: '電力超限' };
+  const refBtn = id => `<button class="refbtn" data-ref="${esc(id)}" title="這個指令的說明" aria-label="這個指令的說明">ℹ</button>`;
+  const refLink = id => ` <button class="reflink" data-ref="${esc(id)}">📖 指令說明</button>`;
+  const usedIn = id => Object.keys(GUIDE.ref || {}).filter(t => Object.values(GUIDE.ref[t]).includes(id)).map(t => TYPE_NAME[t] || t);
+  function buildRef() {
+    const dd = (t, s) => `<dt>${t}</dt><dd>${s}</dd>`;
+    $('#ref-list').innerHTML = CATS.map(cat => {
+      const items = CMDS.filter(c => c.cat === cat); if (!items.length) return '';
+      return `<section class="refcat" data-cat="${esc(cat)}"><h3>${esc(cat)}</h3>` + items.map(c => {
+        const used = usedIn(c.id);
+        const q = [c.cmd, c.what, c.when, c.look, c.risk, c.cat, used.join(' ')].join(' ').toLowerCase();
+        return `<details class="refitem" id="ref-${esc(c.id)}" data-q="${esc(q)}"><summary><code>${esc(c.cmd)}</code></summary><dl>${dd('它在做什麼', esc(c.what))}${dd('什麼時候用', esc(c.when) + (used.length ? `<br><span class="muted">會用到的題目：${esc(used.join('、'))}</span>` : ''))}${dd('輸出要看哪裡', esc(c.look))}${dd('常見誤用或風險', esc(c.risk))}</dl></details>`;
+      }).join('') + '</section>';
+    }).join('') + '<p class="muted refnone" hidden>找不到符合的指令。</p>';
+  }
+  function filterRef() {
+    const q = $('#ref-search').value.trim().toLowerCase(); let n = 0;
+    document.querySelectorAll('#ref-list .refitem').forEach(el => { const hit = !q || el.dataset.q.includes(q); el.hidden = !hit; if (hit) n++; el.open = !!q && hit; });
+    document.querySelectorAll('#ref-list .refcat').forEach(s => { s.hidden = !s.querySelector('.refitem:not([hidden])'); });
+    document.querySelector('#ref-list .refnone').hidden = n > 0;
+  }
+  function openRef(id) {
+    $('#ref-overlay').hidden = false; $('#ref-search').value = ''; filterRef();
+    document.querySelectorAll('#ref-list .refitem').forEach(el => { el.open = false; el.classList.remove('hl'); });
+    const el = id && document.getElementById('ref-' + id);
+    if (el) { el.open = true; el.classList.add('hl'); el.scrollIntoView({ block: 'center' }); }
+    else $('#ref-search').focus();
+  }
+  function closeRef() { $('#ref-overlay').hidden = true; }
+  function stepsHtml(steps, tag) { tag = tag || 'ol'; return `<${tag} class="steps">${steps.map(s => `<li><code>${esc(s.cmd)}</code>${s.why ? `<span class="why">${esc(s.why)}</span>` : ''}${s.look ? `<span class="look">看哪裡：${esc(s.look)}</span>` : ''}${s.ref ? refLink(s.ref) : ''}</li>`).join('')}</${tag}>`; }
   function gauge(label, pct, cls) { return `<div class="gauge ${cls}"><i style="width:${pct.toFixed(1)}%"></i><span>${esc(label)}</span></div>`; }
 
   // ---------- 事件繫結 ----------
@@ -530,7 +562,11 @@
     newState(); S.tutorial = !!$('#opt-tutorial').checked; $('#start-overlay').hidden = true; $('#gameover').hidden = true; render();
   }
   document.addEventListener('click', e => {
+    if (e.target.id === 'ref-overlay') return closeRef();
     const b = e.target.closest('button'); if (!b) return;
+    if (b.id === 'btn-ref') return openRef();
+    if (b.id === 'btn-ref-close') return closeRef();
+    if (b.dataset.ref) return openRef(b.dataset.ref);
     if (b.id === 'btn-start' || b.id === 'btn-restart') return start();
     if (!S || S.over) return;
     if (b.id === 'btn-wait') return advance(1);
@@ -540,6 +576,8 @@
     if (b.classList.contains('action') && selected) { const a = selected.actions.find(x => x.id === b.dataset.id); if (a) runAction(selected, a); }
   });
   document.addEventListener('keydown', e => { if (e.key === ' ' && S && !S.over && $('#start-overlay').hidden && e.target === document.body) { e.preventDefault(); advance(1); } });
+  buildRef(); document.addEventListener('input', e => { if (e.target && e.target.id === 'ref-search') filterRef(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#ref-overlay').hidden) closeRef(); });
   const b0 = loadBest(); if (b0) $('#start-best').textContent = `目前最高分：${b0.score}`;
   // 新手模式：第一次玩（沒有最高分紀錄）預設勾選；?tutorial=1 強制開啟；帶 ?seed 的測試網址預設不勾
   $('#opt-tutorial').checked = params.get('tutorial') === '1' || (!b0 && !params.has('seed'));

@@ -18,6 +18,7 @@
     <div><label>SLA</label><b id="sla">100.00%</b></div>
     <div><label>最高分</label><b id="best">—</b></div>
     <div><label>備品</label><b id="spares" class="sm">—</b></div>
+    <div><button id="btn-ref" class="ghost" title="列出遊戲裡每個指令的用途、輸出怎麼看、常見誤用">📖 指令說明</button></div>
   </div>
 </header>
 
@@ -63,6 +64,15 @@
   </div>
 </div>
 
+<div id="ref-overlay" class="overlay refov" hidden>
+  <div class="dialog refdlg" role="dialog" aria-label="指令說明">
+    <div class="refhead"><h2>📖 指令說明</h2><button id="btn-ref-close" class="ghost">✕ 關閉</button></div>
+    <p class="muted">遊戲裡出現的每個指令：它在做什麼、什麼時候用、輸出看哪裡、常見誤用。輸出皆為模擬；實機的細節請以你的環境與官方文件為準。</p>
+    <input id="ref-search" type="search" placeholder="搜尋指令或關鍵字（例如 drain、nvidia-smi、ECC）" aria-label="搜尋指令">
+    <div id="ref-list" class="reflist"></div>
+  </div>
+</div>
+
 <div id="gameover" class="overlay" hidden>
   <div class="dialog">
     <h2>💥 值班結束</h2>
@@ -75,6 +85,8 @@
 </div>
 
 <script src="js/incidents.js"></script>
+<script src="js/guide.js"></script>
+<script src="js/guide-cmds.js"></script>
 <script src="js/game.js"></script>
 </body>
 </html>
