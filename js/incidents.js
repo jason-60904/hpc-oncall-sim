@@ -81,7 +81,7 @@
       {
         id: 'drain', cmd: `scontrol update NodeName=${n} State=DRAIN Reason="XID${variant} GPU${gi} ECC"`,
         kind: variant === 94 ? 'info' : 'act', needs: [], out: () => NOOUT,
-        onDo: () => G.drainNode(n, `XID${variant} GPU${gi} ECC`),
+        onDo: () => G.drainNode(n, `XID${variant} GPU${gi} ECC`, inc),
       },
       { id: 'fieldiag', cmd: `🧪 對 ${n} GPU${gi} 執行 NVIDIA Field Diagnostic（官方 RMA 驗證工具）`, kind: 'diag', cost: 3, out: fieldiagOut },
       {
@@ -118,7 +118,7 @@
           { id: 'sel', cmd: `ipmitool -I lanplus -H ${n}-bmc -U admin -E sel elist`, kind: 'info', out: () => { const p2 = x => String(x).padStart(2, '0'); const d = G.date(inc.at), dt = `${p2(d.getUTCMonth() + 1)}/${p2(d.getUTCDate())}/${d.getUTCFullYear()}`, tm = `${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}:${p2(d.getUTCSeconds())}`;
             return `   1a1 | ${dt} | ${tm} | Critical Interrupt #0xd1 | Bus Uncorrectable error | Asserted\n   1a2 | ${dt} | ${tm} | Temperature #0x3f | Upper Non-critical going high | Asserted`; } },
           { id: 'aer', cmd: `ssh ${n} journalctl -k | grep -iE 'aer|pcie'`, kind: 'info', out: () => `${G.fmtJournal(inc.at)} ${n} kernel: pcieport ${rootPortBdf(gi)}: AER: Uncorrected (Fatal) error received: ${pciShort(gi)}.0\n${G.fmtJournal(inc.at)} ${n} kernel: ${pciShort(gi)}.0: PCIe Bus Error: severity=Uncorrected (Fatal), type=Transaction Layer, (Receiver ID)` },
-          { id: 'drain', cmd: `scontrol update NodeName=${n} State=DRAIN Reason="XID79 GPU${gi} off bus"`, kind: 'act', needs: [], out: () => NOOUT, onDo: () => G.drainNode(n, `XID79 GPU${gi} off bus`) },
+          { id: 'drain', cmd: `scontrol update NodeName=${n} State=DRAIN Reason="XID79 GPU${gi} off bus"`, kind: 'act', needs: [], out: () => NOOUT, onDo: () => G.drainNode(n, `XID79 GPU${gi} off bus`, inc) },
           {
             id: 'cycle', cmd: `ipmitool -I lanplus -H ${n}-bmc -U admin -E chassis power cycle`, kind: 'act', needs: ['drain'], cost: 2, out: () => 'Chassis Power Control: Cycle',
             // 斷電重開後，HGX 要開機一陣子 nvidia-smi 才看得到 8 張卡：至少 2 個 tick（約 10 分鐘）才能驗證
@@ -277,7 +277,7 @@
         const ib = up => `CA 'mlx5_3'\n\tCA type: MT4129\n\tNumber of ports: 1\n\tFirmware version: 28.39.1002\n\tHardware version: 0\n\tNode GUID: 0xa088c20300f1${(30 + parseInt(n.slice(3))).toString(16)}2c\n\tSystem image GUID: 0xa088c20300f1${(30 + parseInt(n.slice(3))).toString(16)}2c\n\tPort 1:\n\t\tState: ${up ? 'Active' : 'Down'}\n\t\tPhysical state: ${up ? 'LinkUp' : 'Polling'}\n\t\tRate: ${up ? 400 : 10}\n\t\tBase lid: ${up ? 40 + parseInt(n.slice(3)) : 65535}\n\t\tLMC: 0\n\t\tSM lid: 1\n\t\tCapability mask: 0xa751e848\n\t\tPort GUID: 0xa088c20300f1${(30 + parseInt(n.slice(3))).toString(16)}2c\n\t\tLink layer: InfiniBand`;
         return [
           { id: 'ibstat', cmd: `ssh ${n} ibstat mlx5_3`, kind: 'diag', out: () => ib(inc.flags.reseated) },
-          { id: 'drain', cmd: `scontrol update NodeName=${n} State=DRAIN Reason="IB mlx5_3 flapping"`, kind: 'act', needs: [], out: () => NOOUT, onDo: () => G.drainNode(n, 'IB mlx5_3 flapping') },
+          { id: 'drain', cmd: `scontrol update NodeName=${n} State=DRAIN Reason="IB mlx5_3 flapping"`, kind: 'act', needs: [], out: () => NOOUT, onDo: () => G.drainNode(n, 'IB mlx5_3 flapping', inc) },
           {
             id: 'reseat', cmd: `🔌 派現場工程師重新插拔 ${n} mlx5_3 的 OSFP 光纖模組`, kind: 'act', needs: ['drain'], cost: 2, out: () => `現場回報：${n} 背板 port 4 OSFP 模組重新插拔完成，光纖端面已清潔。`, onDo: () => { inc.flags.reseated = true; },
             early: { sla: 0.6, score: 120, msg: `節點還在接 job 就去拔線：剛派上去的 multi-node job 立刻 NCCL error 掛掉。先 DRAIN 再動實體線路。`, effect: () => G.failJobsOn(n, 'IB link pulled') },

@@ -67,7 +67,12 @@
     },
     // --- 節點操作 ---
     faultNode(name, inc, kind) { const nd = G.node(name); nd.fault = inc.id; nd.faultKind = kind; G.failJobsOn(name, kind === 'ib' ? 'NCCL error (IB link down)' : 'GPU XID error'); },
-    drainNode(name, reason) { const nd = G.node(name); nd.drain = true; nd.reason = reason; },
+    // inc：設 DRAIN 的事件。事件已經驗證並 RESUME 過，就不再 DRAIN（避免結案後留下沒人能 RESUME 的孤兒 DRAIN）
+    drainNode(name, reason, inc) {
+      const nd = G.node(name);
+      if (inc && inc.done.has('resume') && !nd.fault) { G.log(`${name} 已經驗證並 RESUME，不再 DRAIN（沒有理由把好的節點拉下來）`); return; }
+      nd.drain = true; nd.reason = reason; nd.drainBy = inc ? inc.id : null;
+    },
     resumeNode(name, keepFault) { const nd = G.node(name); nd.drain = false; nd.down = false; nd.reason = ''; nd.rebootReq = null; if (!keepFault) { nd.fault = null; nd.faultKind = null; nd.blackhole = 0; } },
     rebootNode(name, ticks, resumeAfter) {
       const nd = G.node(name); G.failJobsOn(name, 'node rebooted');
@@ -377,7 +382,12 @@
   function resolveIncident(inc, how) {
     const d = DEFS[inc.type];
     S.incidents = S.incidents.filter(i => i !== inc);
-    if (inc.node) { const nd = G.node(inc.node); if (nd && nd.fault === inc.id) { nd.fault = null; nd.faultKind = null; nd.blackhole = 0; if (nd.down && inc.type === 'SLURMD') { nd.down = false; nd.reason = ''; } } }
+    if (inc.node) {
+      const nd = G.node(inc.node);
+      if (nd && nd.fault === inc.id) { nd.fault = null; nd.faultKind = null; nd.blackhole = 0; if (nd.down && inc.type === 'SLURMD') { nd.down = false; nd.reason = ''; } }
+      // 保險：這個事件設的 DRAIN，在結案時節點已經沒有故障、也不是 RMA → 解除，不留下孤兒 DRAIN
+      if (nd && nd.drain && nd.drainBy === inc.id && !nd.fault && !nd.rma && !nd.rebootReq) { nd.drain = false; nd.reason = ''; nd.drainBy = null; G.log(`${nd.name}：事件結案，解除事件期間設的 DRAIN`); }
+    }
     d.onResolve && d.onResolve(G, inc);
     if (selected === inc) selected = S.incidents[0] || null;
     if (how === 'auto') { G.log(`事件 #${inc.id} 隨 job 結束而消失（未計分）`); return; }
